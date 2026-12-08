@@ -162,6 +162,7 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 | `DRAFTS` / `VISION` | `1` / `1` | Enable DSpark speculative decoding / native vision tower |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | API listen address on `spark1` |
 | `CHAT_TEMPLATE` | `model/chat_template.jinja` | Chat template rank 0 serves (see [Chat template](#chat-template)); empty: the checkpoint's own |
+| `CPUSET` | `15-19` | CPUs both ranks' containers may run on (`docker --cpuset-cpus`); the Cortex-X925s of the 16 MB L3 cluster, keeping the slower A725s and IRQs out. Empty: inherit the host's set |
 
 ## Troubleshooting
 
@@ -179,6 +180,12 @@ All patches (`0001`–`0089`), cluster orchestration scripts (`start.sh`, `stop.
 - **Patches `0051`–`0064`, `0066`–`0081`**: Blackwell (`sm_121`) Tensor Core acceleration — Q8 TC decode (`m16n8k16`), RoCE BF16 all-reduce, FlashAttention-2 sliding prompt attention, dense & EXL3 MXFP8 prefill (`m16n8k32`), DSpark Q4 TC & INT4-g128 vocab pick, FP8 E4M3 paged DSpark KV, FP8 E4M3 global `int4` prompt attention with chunk pre-expansion, CUDA graph capture for DSpark `walkBatch` & `encodeBatch`, TP-sharded sampled winner reduction, seed-coupled keyed Gumbel-max sampling, EXL3 K-loop interleaving, and direct BF16 `down_fuse` into RoCE.
 - **Patches `0082`–`0085`**: Server reliability, prompt caching, and tool-calling ergonomics — grammar cleanup on failed stream open, `TF_EXTRA_EOS` custom stop tokens, rejected tool-call diagnostics, message-boundary prompt caching & shared-prefix forking (`snap_cut_invariant` + `snap_fork`), and stray tool-call rescue (patches `0082`, `0083`, `0085` ported from our [GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold](https://github.com/MiaAI-Lab/GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold) and [Inkling-2-Mini-DGX-Spark-TensorFold](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold) recipes).
 - **Patches `0086`–`0089`**: Paged global KV pool admission accounting (charge fixed pool once regardless of `PARALLEL`), grammar-constrained structured output on CUDA (`first_masked` + masked `verifyShared` for `response_format: json_schema`/`json_object` and `tool_choice: required`/named), prompt-cache lookup error logging in `lane_stream.kept()`, and prompt-cache resume/keep support for image-bearing conversations.
+- **Patch `0101` (local)**: `TF_INKLING2_ROUND_PROFILE=1` (default off) — cumulative engine round timing at
+  `/metrics` (`engine_rounds_total`, `engine_step/verify/draft_seconds_sum`) for A/B-ing decode changes; off by default, one clock read and a few atomics per round.
+- **Patch `0100` (local)**: `TF_INKLING2_LEARN_ROW_COSTS=1` (default off) — the depth rule prices a shared round's
+  rows from the rounds the server has actually run (the engine's built-in per-width least-squares row-cost fit), on top of the
+  static `TF_INKLING2_SHARED_COSTS` table. Ported from the DeepSeek-V4.1 recipe's `TF_DS_ALLOCATE_LEARNED`; the ink engine
+  carries the machinery, so this is only the inkling2 wiring.
 - **Benchmarking**: Throughput and latency measurements were collected with **[sparkDash](https://github.com/MiaAI-Lab/sparkDash/)**.
 
 ### Upstream Projects & Acknowledgements

@@ -159,16 +159,40 @@ else
 fi
 tp4_check_worker_memory "$need_gib"
 
+# Swap on every rank. With TF_INKLING2_LOAD_PREFETCH (patch 0121, on by default) the engine's ~1.4 GiB (rank 0) / ~0.7 GiB
+# (rank 1) of cold startup memory stays resident after boot instead of being swapped out during the slow load; without
+# swap the kernel cannot reclaim it under pressure (runs/sweep-20261204/out-b121/ROOT-CAUSE.md). MIN_SWAP_GIB (default 4)
+# is the smallest SwapTotal accepted; SWAP_CHECK=0 starts anyway.
+check_swap() {   # check_swap RANK HOST SWAPTOTAL_KIB
+  local gib=$(( ${3:-0} / 1048576 ))
+  if (( ${3:-0} >= ${MIN_SWAP_GIB:-4} * 1048576 )); then
+    log "Rank $1 ($2): ${gib} GiB swap"
+  else
+    local msg="rank $1 ($2) has ${gib} GiB swap (SwapTotal ${3:-unknown} KiB); needs at least ${MIN_SWAP_GIB:-4} GiB with TF_INKLING2_LOAD_PREFETCH=${TF_INKLING2_LOAD_PREFETCH:-0} (add a swapfile, or set TF_INKLING2_LOAD_PREFETCH=0)"
+    if (( DRY )) || [[ "${SWAP_CHECK:-1}" == 0 ]]; then warn "$msg"; else die "$msg (SWAP_CHECK=0 starts anyway)"; fi
+  fi
+}
+check_swap 0 "$(hostname)" "$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)"
+for i in $(worker_ids); do
+  check_swap "$i" "$(whost "$i")" "$(wssh_n "$i" awk '/^SwapTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+done
+
 ENV_ARGS=()
 while IFS='=' read -r name _; do
   [[ "$name" == TENSORFOLD_API_KEY || "$name" == TF_INKLING2_RANK || "$name" == TF_INKLING2_WORLD ]] && continue
   ENV_ARGS+=(-e "$name=${!name}")
-done < <(env | grep -E '^(TENSORFOLD|TF_INKLING2|TF_REASONING|TF_TOOL_CALL)_[A-Z0-9_]+=' || true)
+done < <(env | grep -E '^(TENSORFOLD|TF_INKLING2|TF_REASONING|TF_TOOL_CALL)_[A-Z0-9_]+=|^TF_SHARED_PRICE_LOG=' || true)
 KEY_ARGS=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || { export TENSORFOLD_API_KEY; KEY_ARGS=(-e TENSORFOLD_API_KEY); }
 
+[[ -z "$CPUSET" || "$CPUSET" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]] || die "CPUSET is a docker cpu list (15-19, or empty to take the host's), not $CPUSET"
 RUN_ARGS=(--gpus all --ipc=host --network host --shm-size 16g --cap-add IPC_LOCK
           --ulimit memlock=-1 --ulimit stack=67108864 --ulimit core=0)
+[[ -z "$CPUSET" ]] || RUN_ARGS+=(--cpuset-cpus "$CPUSET")   # both ranks: the engine cores (config.sh's CPUSET)
 [[ ! -e /dev/infiniband ]] || RUN_ARGS+=(--device /dev/infiniband)
+# PROFILE_CAPS=1 (profiling runs only, e.g. runs/sweep-20261204/profile/capture.sh): CAP_SYS_ADMIN for both ranks, which
+# nsys's hardware CUDA trace needs while the driver restricts GPU profiling to admins (RmProfilingAdminOnly=1, the
+# default; without it CUPTI returns INSUFFICIENT_PRIVILEGES and the trace has no kernels). Unset in production.
+[[ "${PROFILE_CAPS:-0}" != 1 ]] || RUN_ARGS+=(--cap-add SYS_ADMIN)
 
 RUN_LOG_DIR="$LOG_DIR/run-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 if (( ! DRY )); then
@@ -269,7 +293,8 @@ log "Cluster ready after ${LOADED_S}s"
 step 5 "Smoke test: one chat completion"
 SERVED=$(served_name || echo "$SERVED_NAME")
 body="{\"model\": \"$SERVED\", \"max_tokens\": 256, \"temperature\": 0, \"chat_template_kwargs\": {\"reasoning_effort\": \"none\"}, \"messages\": [{\"role\": \"user\", \"content\": \"Reply with OK.\"}]}"
-if smoke=$(curl -s --max-time 180 "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
+SMOKE_H=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || SMOKE_H=(-H "Authorization: Bearer $TENSORFOLD_API_KEY")
+if smoke=$(curl -s --max-time 180 ${SMOKE_H[@]+"${SMOKE_H[@]}"} "$URL/v1/chat/completions" -H 'Content-Type: application/json' -d "$body" |
            python3 -c 'import json,sys; r = json.load(sys.stdin); m = r["choices"][0]["message"]; c = (m.get("content") or m.get("reasoning") or m.get("reasoning_content") or "").strip(); assert c; print(repr(c[:40]) + ",", r["usage"]["completion_tokens"], "tokens")' 2>/dev/null); then
   log "OK: $smoke"
 else

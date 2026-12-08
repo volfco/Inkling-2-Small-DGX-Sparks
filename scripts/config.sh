@@ -149,6 +149,60 @@ if [[ "$TP" == 2 && "$DRAFTS" == 0 ]]; then
   export TF_INKLING2_L2_STAGE="${TF_INKLING2_L2_STAGE:-1}"
   export TF_INKLING2_L2_PREFETCH="${TF_INKLING2_L2_PREFETCH:-1}"
 fi
+# 0104's L2 prefetch pacing: cap tf_ink2_l2_prefetch's grid at 2 blocks (the old hardcoded cap was 8). Measured at TP=2 with
+# DRAFTS=1 and L2_STAGE/L2_PREFETCH/EXL3_DEC_SWAP on (2026-12-04, runs/sweep-20261204/out-pace{,2}): count x1 +0.9-1.7%
+# (verify -1.15% a round, 3 arms), prose and code within noise, no regression. Inert while both L2 flags are off. Hints only:
+# same bits.
+if [[ "$TP" == 2 && "$DRAFTS" == 1 ]]; then
+  export TF_INKLING2_L2_PREFETCH_MAX_BLOCKS="${TF_INKLING2_L2_PREFETCH_MAX_BLOCKS:-2}"
+fi
+# Patch 0107: after a round the depth rule grants no drafts, re-probe after 2 plain rounds instead of 8
+# (depth_probe_every; the doubling up to plain_wait_most stays). Adopted 2026-12-04 (runs/sweep-20261204/out-wait):
+# x1 step ms a token -7.0% prose, -2.8% code, count flat, x2/x4 flat (shared rounds price a probe by stale chances: 0108).
+# `draft: false` replies are unchanged; drafted greedy replies fork on near-ties like any verify-width change.
+if [[ "$DRAFTS" == 1 ]]; then
+  export TF_INKLING2_PLAIN_WAIT="${TF_INKLING2_PLAIN_WAIT:-2}"
+fi
+# Patch 0108: in a shared round a stream whose last grant was no drafts holds its probe depth when plain_guard's
+# probe fires, instead of an allocation priced by the chances that lost the grant (which kept x2 streams plain to the
+# end of each request). Adopted 2026-12-05 (runs/sweep-20261204/out-probe): x2 aggregate +2.6% (3/3 reps), x4 and
+# x1 neutral, `draft: false` replies unchanged.
+if [[ "$DRAFTS" == 1 ]]; then
+  export TF_INKLING2_SHARED_PROBE="${TF_INKLING2_SHARED_PROBE:-1}"
+fi
+# Patch 0109: in a shared round a stream whose last grant was positive and whose next hold is cut to none is recorded
+# as granted none, so plain_guard's probe re-prices it after TF_INKLING2_PLAIN_WAIT rounds instead of staying latched
+# plain. Adopted 2026-12-06 (runs/sweep-20261204/out-unlatch2, out-unlatch2-x24): prevents intermittent x2/x4 latch
+# collapses (+16-43% code, +47-72% count when latched; zero cost when unlatched; x1/serial unchanged).
+if [[ "$DRAFTS" == 1 ]]; then
+  export TF_INKLING2_SHARED_UNLATCH="${TF_INKLING2_SHARED_UNLATCH:-1}"
+fi
+# Patch 0129: size the shared decode forward's rollback history, both full-vocabulary sampling buffers and its logits
+# rows for the configured stream count instead of 16 streams (128 rows). Follows PARALLEL (the slots a forward can
+# share), clamped to the rule's 16. Adopted 2026-12-07 (runs/adopt-0129-0139/GATE.md, sweep runs/sweep-20261204/out-0140):
+# rank 0 resident -0.28 GiB at PARALLEL=4 (the only value measured), x1/x2/x4 and prefill within noise, greedy, resume,
+# image and seeded top-k replies identical.
+if [[ "$TP" == 2 ]]; then
+  export TF_INKLING2_SHARED_STREAMS="${TF_INKLING2_SHARED_STREAMS:-$(( PARALLEL < 16 ? PARALLEL : 16 ))}"
+fi
+# Patch 0139: a bounded top_k row with no top_p/min_p cut all-gathers each rank's top k (key, id) candidates instead of
+# 201 KB of bf16 logits a row a rank, then draws on the union: the same bits. Adopted 2026-12-07 with 0129 (same gate):
+# seeded top-k replies identical (12/12 in five rounds), throughput neutral on x4 sampled bursts. Measured at TP=2 only.
+if [[ "$TP" == 2 ]]; then
+  export TF_INKLING2_TOPK_EXCHANGE="${TF_INKLING2_TOPK_EXCHANGE:-1}"
+fi
+# Patch 0133 (revised): rank 0's vision tower scratch and every slot's image rows are made on first use and grown to
+# the request's validated visual rows (a high-water buffer per slot) instead of at the 4,096-token cap at startup.
+# Adopted 2026-12-08 (runs/adopt-0133/GATE.md, rerun runs/sweep-20261204/out-0141): rank 0 resident -0.70 GiB; greedy,
+# resume, image and seeded top-k replies identical; a 4,096-visual-token image and a two-image request beside three text
+# streams ran with 0 errors and identical replies. Inert without --vision.
+export TF_INKLING2_VISION_SCRATCH_GROW="${TF_INKLING2_VISION_SCRATCH_GROW:-1}"
+# Patch 0121: three reader threads pull each layer's checkpoint shards into page cache one layer ahead of the loader.
+# Adopted 2026-12-08 (runs/sweep-20261204/out-b121/RESULTS.md, ROOT-CAUSE.md): checkpoint load 292-304 s -> 174-185 s,
+# identical exact.py hashes, decode within noise. The engine's cold startup anon (~1.4 GiB rank 0, ~0.7 GiB rank 1) then
+# stays resident instead of being swapped out during the slow load, so MemAvailable reads ~1 GiB lower; it is still
+# swappable, which is why start.sh requires swap (MIN_SWAP_GIB) while this is on. 0 turns it off.
+export TF_INKLING2_LOAD_PREFETCH="${TF_INKLING2_LOAD_PREFETCH:-3}"
 # The depth rule's verify costs with drafts, measured on this cluster (TF_INKLING2_VERIFY_TRACE=1, distinct prompts):
 # a lone stream's window ms by rows, and a shared forward's ms by total rows. Without them it drafts full blocks in
 # shared rounds (4x distinct 42.6 tok/s instead of 58.9).
@@ -273,6 +327,13 @@ mem_need_gib() {
 MEM_NEED_GIB="${MEM_NEED_GIB:-}"
 MEM_FLOOR_GIB="${MEM_FLOOR_GIB:-$TENSORFOLD_MEMORY_RESERVE_GIB}"
 drafts_label() { if [[ "$DRAFTS" == 1 ]]; then echo on; else echo off; fi; }
+
+# The CPUs both ranks' containers may run on (docker --cpuset-cpus). On a GB10 the Cortex-X925 cores are 5-9 (8 MB L3
+# cluster) and 15-19 (16 MB L3 cluster, cpu_capacity 1017-1024); the A725s (0-4, 10-14; cpu_capacity 718-731) are the
+# slow ones. 15-19 gives the engine the fastest cores on the wide-L3 cluster. Empty: inherit the host's set.
+# A host without these CPUs refuses the start (docker: invalid --cpuset-cpus). scripts/cores.sh keeps IRQs and the
+# governor off these cores; the Next-gen counterpart (grub-engine-irq) is manual, see the Justfile.
+CPUSET="${CPUSET-15-19}"
 
 KERNEL_CACHE="${KERNEL_CACHE:-$HOME/.cache/tensorfold-inkling2-small}"
 STATE_DIR="${STATE_DIR:-$HOME/.local/state/inkling2-small-tf}"
