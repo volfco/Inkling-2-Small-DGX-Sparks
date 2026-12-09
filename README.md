@@ -11,9 +11,11 @@
   <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
 </p>
 
+> **Release v1.3** (2026-12-09): production patch series `0001`–`0139` (100 patches). Single-stream decode **+3 to +12%** over v1.2, checkpoint load **−39%** (≈300 s → ≈180 s) with layer read-ahead, about **1 GiB more free memory on rank 0**, and a start-time swap check. Example `.env` files in [`examples/`](examples/). See [Performance](#performance-2-dgx-spark-gb10-tp2).
+>
 > **Release v1.2** (2026-12-03): TensorFold patches `0001`–`0089` — CUDA structured output (`json_schema`/`json_object`, `tool_choice: required`/named), paged global KV pool admission scaling with `PARALLEL`, chat-template tool-result prefix fix, `CKPT_GIB`/`MASTER_ADDR` startup fixes, and prompt-cache lookup diagnostics.
 
-Serve **[Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw)** (default) or **[Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw](https://huggingface.co/Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw)** (`DERISKED=1`) on **2× NVIDIA DGX Spark (GB10 `sm_121`, TP=2)** or **4× DGX Spark (TP=4)** using [TensorFold](https://github.com/ajensenwaud/TensorFold) (`tensorfold-native`, patches `0001`–`0089`).
+Serve **[Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw)** (default) or **[Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw](https://huggingface.co/Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw)** (`DERISKED=1`) on **2× NVIDIA DGX Spark (GB10 `sm_121`, TP=2)** or **4× DGX Spark (TP=4)** using [TensorFold](https://github.com/ajensenwaud/TensorFold) (`tensorfold-native`, production patch series `0001`–`0139`).
 
 The checkpoint (~188 GiB) lives on `spark1` only; workers mount it read-only over NFSv4.2 on ConnectX-7 (`10.80.0.1`) and communicate via RoCE v2 / NCCL.
 
@@ -80,9 +82,65 @@ docker logs -f inkling2-small-tf
 
 ## Performance (2× DGX Spark GB10, TP=2)
 
-Measured via [sparkDash](https://github.com/MiaAI-Lab/sparkDash/) on `Inkling-2-Small-EXL3-2.55bpw-g28` with recipe defaults (`KV_DTYPE=int4`, `DRAFTS=1` DSpark, `VISION=1`, `CONTEXT=524288`, `PARALLEL=4`, `TF_INKLING2_GLOBAL_POOL_TOKENS=1048576`).
+### v1.3 against v1.2 (same harness)
 
-### Decode (Prose, `temp 0.7` · thinking on · `top_k 20`)
+Both columns were measured with [`tools/bench.py`](tools/bench.py) on the Cyber checkpoint
+(`Inkling-2-Small-Derisked-EXL3-2.55bpw-s28`) with recipe defaults (`DRAFTS=1`, `VISION=1`, `CONTEXT=524288`,
+`PARALLEL=4`, `KV_DTYPE=int4`): greedy, three salted repetitions of 128 tokens per prompt, two boots per image,
+medians of the six requests. v1.2 is the release image (patches `0001`–`0089`, its defaults); v1.3 is this release
+with [`examples/production.env`](examples/production.env).
+
+| Metric | v1.2 | v1.3 | Δ |
+| --- | ---: | ---: | ---: |
+| x1 decode, prose | 38.5 tok/s | 43.0 tok/s | **+11.7%** |
+| x1 decode, code | 56.4 tok/s | 59.1 tok/s | **+4.8%** |
+| x1 decode, count | 119.5 tok/s | 123.2 tok/s | **+3.1%** |
+| Checkpoint load (rank 0) | 292–304 s | 175–185 s | **−39%** |
+| Start to healthy | ≈310 s | 191 s | **−38%** |
+| Rank 0 resident model + buffers¹ | 98.76 GiB | 97.78 GiB | **−0.98 GiB** |
+
+¹ Against the image just before patches `0129`/`0133` (the v1.2 release image was not measured on this line).
+v1.3 x1 code is from the `0133` adoption gate's controls (patches through `0139` without `0121`, which only changes
+loading); the other v1.3 rows are from the production image. Greedy replies with `"draft": false` are identical
+between the two series. Drafted greedy replies can fork at near-ties when the draft policy grants a different verify
+width (patches `0107`–`0109`); every patch adopted since passed `tools/exact.py` and seeded-sampling checks against
+the image before it.
+
+### Concurrency (v1.3)
+
+Sustained load: each stream is refilled with a new request as soon as one finishes, for 90 s; tok/s is completed
+tokens over wall time, p95 is the 95th percentile gap between visible events a stream receives. Two boots each.
+
+| Streams | Prose aggregate | Prose p95 gap | Code aggregate | Code p95 gap |
+| --- | ---: | ---: | ---: | ---: |
+| ×2 | 55.6 / 57.1 tok/s | 84 ms | 89.7 / 89.1 tok/s | 117 ms |
+| ×4 | 72.9 / 72.5 tok/s | 114 ms | 112.1 / 113.4 tok/s | 160 ms |
+| ×8 (`PARALLEL=8`) | 93.1 tok/s | 154 ms | 135.5 tok/s | — |
+
+`PARALLEL=8` (with `TF_INKLING2_SHARED_STREAMS=8`, see [`examples/parallel8.env`](examples/parallel8.env)) adds
+**+24–27% prose / +20% code** aggregate throughput at eight active streams over four (93.1 vs 73.5–74.9 and 135.5 vs 112.5–112.6 tok/s), each stream running slower
+(prose 18.7 → 11.6 tok/s). With one, two or four active streams it costs nothing measurable: x1 43.4 / 43.1 vs
+43.0 / 42.9 tok/s, sustained ×2 and ×4 within ±2% of four slots, identical replies. The price is memory: about 1 GiB
+less free on rank 0 and a smaller prompt cache (3.4–3.8 vs 4.2–5.4 GiB at boot). It is not the default.
+
+### Prefill (v1.3)
+
+| Prompt | Throughput | TTFT | Δ vs before `0129` |
+| --- | ---: | ---: | ---: |
+| 8K (7,879 tokens) | 2,399 tok/s | 3.28 s | +0.7% |
+| 32K (31,441 tokens) | 2,456 tok/s | 12.80 s | −0.4% |
+| 123K (122,645 tokens) | ≈2,285 tok/s | 53.6–53.9 s | — |
+
+Prefill is unchanged by this release's patches (within the ±0.5% boot-to-boot spread).
+
+### v1.2 release numbers (sparkDash)
+
+Measured via [sparkDash](https://github.com/MiaAI-Lab/sparkDash/) on `Inkling-2-Small-EXL3-2.55bpw-g28` with v1.2's
+defaults (`KV_DTYPE=int4`, `DRAFTS=1` DSpark, `VISION=1`, `CONTEXT=524288`, `PARALLEL=4`,
+`TF_INKLING2_GLOBAL_POOL_TOKENS=1048576`). sparkDash samples (`temp 0.7`, thinking on, `top_k 20`) and counts
+differently from `tools/bench.py`, so compare these only with each other.
+
+#### Decode (Prose, `temp 0.7` · thinking on · `top_k 20`)
 
 | Concurrency | Aggregate | Per Stream | TTFT |
 | --- | ---: | ---: | ---: |
@@ -90,7 +148,7 @@ Measured via [sparkDash](https://github.com/MiaAI-Lab/sparkDash/) on `Inkling-2-
 | **×2** | **64.2 tok/s** | 33.6 tok/s | 706 ms |
 | **×4** | **83.4 tok/s** | 21.2 tok/s | 697 ms |
 
-### Prefill
+#### Prefill
 
 | Context | Throughput | TTFT | Tokens |
 | --- | ---: | ---: | ---: |
@@ -144,7 +202,7 @@ tools/prompt_prefix_check.py --url http://127.0.0.1:8888    # OK: every step is 
 
 ## Configuration
 
-Override via environment variables or `.env` (defaults in [`scripts/config.sh`](scripts/config.sh)):
+Override via environment variables or `.env` (defaults in [`scripts/config.sh`](scripts/config.sh)). [`examples/production.env`](examples/production.env) is the configuration the v1.3 numbers were measured with; copy it to `.env` and fill in the hosts and paths:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -162,17 +220,20 @@ Override via environment variables or `.env` (defaults in [`scripts/config.sh`](
 | `DRAFTS` / `VISION` | `1` / `1` | Enable DSpark speculative decoding / native vision tower |
 | `PORT` / `HOST` | `8888` / `0.0.0.0` | API listen address on `spark1` |
 | `CHAT_TEMPLATE` | `model/chat_template.jinja` | Chat template rank 0 serves (see [Chat template](#chat-template)); empty: the checkpoint's own |
+| `TF_INKLING2_LOAD_PREFETCH` | `3` | Reader threads that pull the next layer's checkpoint shards into page cache during the load (patch `0121`); `0` turns it off. Needs swap (below) |
+| `MIN_SWAP_GIB` / `SWAP_CHECK` | `4` / `1` | `start.sh` refuses to start unless every rank has at least `MIN_SWAP_GIB` of swap; `SWAP_CHECK=0` starts anyway |
 | `CPUSET` | `15-19` | CPUs both ranks' containers may run on (`docker --cpuset-cpus`); the Cortex-X925s of the 16 MB L3 cluster, keeping the slower A725s and IRQs out. Empty: inherit the host's set |
 
 ## Troubleshooting
 
+- **`start.sh` stops with `rank N (...) has 0 GiB swap`:** with `TF_INKLING2_LOAD_PREFETCH` on (the default), the engine's startup memory stays resident instead of being swapped out during the slower load. Without swap the kernel cannot reclaim it under pressure. Add a swapfile on that node (`sudo fallocate -l 16G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile`), or start with `TF_INKLING2_LOAD_PREFETCH=0` (≈120 s slower load), or `SWAP_CHECK=0`.
 - **Prompt cache stops resuming after an image enters a chat (`resumed at 0, kept 0` with frozen counters):** Fixed in patch `0089` (`inkling2/lanes.zig` previously disabled resume and keep whenever `s.images.len > 0`; `cache_images.zig` already keys kept states by each image's exact `(at, tokens, gh, gw, hash)`, so image-bearing conversations now resume and keep safely and skip re-encoding already-cached images). Patch `0088` also logs any unexpected lookup errors in `lane_stream.kept()`.
 
 ## Credits
 
 ### MiaAI-Lab
 
-All patches (`0001`–`0089`), cluster orchestration scripts (`start.sh`, `stop.sh`, `scripts/`), microbenchmarking/verification harnesses (`tools/`), and the EXL3 2.55 bpw quantizations ([`Inkling-2-Small-EXL3-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw) and [`Inkling-2-Small-DERISKED-Cyber-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw)) were originally developed by **[MiaAI-Lab](https://github.com/MiaAI-Lab)**:
+All patches (`0001`–`0139`), cluster orchestration scripts (`start.sh`, `stop.sh`, `scripts/`), microbenchmarking/verification harnesses (`tools/`), and the EXL3 2.55 bpw quantizations ([`Inkling-2-Small-EXL3-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw) and [`Inkling-2-Small-DERISKED-Cyber-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-DERISKED-Cyber-2.55bpw)) were originally developed by **[MiaAI-Lab](https://github.com/MiaAI-Lab)**:
 
 - **Patches `0001`–`0007`**: TP=2 / TP=4 Inkling 2 Small support, ModelOpt NVFP4/MXFP8 loading, FP8 KV cache, exact prefill, multi-rank comms, bandwidth-optimized kernels, and DSpark speculative decoding.
 - **Patches `0008`, `0010`–`0050`**: EXL3 `mcg`-codebook routed experts alongside BF16 dense weights, decode/prefill kernel fusions, RoCE v2 all-gather integration, 4,096-row 128-member prompt tiling, PDL & L2 staging, TP=2 DSpark drafter, Q8/EXL3 decode optimizations, and fixed-shape kernels.
@@ -180,13 +241,19 @@ All patches (`0001`–`0089`), cluster orchestration scripts (`start.sh`, `stop.
 - **Patches `0051`–`0064`, `0066`–`0081`**: Blackwell (`sm_121`) Tensor Core acceleration — Q8 TC decode (`m16n8k16`), RoCE BF16 all-reduce, FlashAttention-2 sliding prompt attention, dense & EXL3 MXFP8 prefill (`m16n8k32`), DSpark Q4 TC & INT4-g128 vocab pick, FP8 E4M3 paged DSpark KV, FP8 E4M3 global `int4` prompt attention with chunk pre-expansion, CUDA graph capture for DSpark `walkBatch` & `encodeBatch`, TP-sharded sampled winner reduction, seed-coupled keyed Gumbel-max sampling, EXL3 K-loop interleaving, and direct BF16 `down_fuse` into RoCE.
 - **Patches `0082`–`0085`**: Server reliability, prompt caching, and tool-calling ergonomics — grammar cleanup on failed stream open, `TF_EXTRA_EOS` custom stop tokens, rejected tool-call diagnostics, message-boundary prompt caching & shared-prefix forking (`snap_cut_invariant` + `snap_fork`), and stray tool-call rescue (patches `0082`, `0083`, `0085` ported from our [GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold](https://github.com/MiaAI-Lab/GLM-5.3-DERISKED-Cyber-DGX-Sparks-TensorFold) and [Inkling-2-Mini-DGX-Spark-TensorFold](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold) recipes).
 - **Patches `0086`–`0089`**: Paged global KV pool admission accounting (charge fixed pool once regardless of `PARALLEL`), grammar-constrained structured output on CUDA (`first_masked` + masked `verifyShared` for `response_format: json_schema`/`json_object` and `tool_choice: required`/named), prompt-cache lookup error logging in `lane_stream.kept()`, and prompt-cache resume/keep support for image-bearing conversations.
+- **Patch `0091`**: FP32-output DSpark Q4 tensor-core kernel for the non-RoCE path.
+- **Patches `0104`, `0107`–`0109`**: decode pacing and draft policy — `TF_INKLING2_L2_PREFETCH_MAX_BLOCKS=2` caps the L2 prefetch grid (count x1 +0.9–1.7%), `TF_INKLING2_PLAIN_WAIT=2` re-probes drafts two plain rounds after a zero grant (x1 step time −7% prose), `TF_INKLING2_SHARED_PROBE=1` and `TF_INKLING2_SHARED_UNLATCH=1` stop x2/x4 streams from latching into plain decode (+2.6% x2; +16–72% when a latch happened).
+- **Patch `0121`**: `TF_INKLING2_LOAD_PREFETCH=3` — three reader threads read each layer's shards one layer ahead of the loader: checkpoint load 292–304 s → 175–185 s, same weights and outputs.
+- **Patch `0129`**: decode rollback history, sampling buffers and logits rows sized for `PARALLEL` instead of 16 streams (rank 0 −0.28 GiB at `PARALLEL=4`).
+- **Patch `0133`**: vision tower scratch and per-slot image rows created on first use and grown to the request's image (rank 0 −0.70 GiB before the first image; a 4,096-visual-token image beside three text streams runs with 0 errors).
+- **Patch `0139`**: `TF_INKLING2_TOPK_EXCHANGE=1` — a bounded `top_k` sample all-gathers each rank's top-k candidates instead of full bf16 logits rows; the same bits.
 - **Patch `0101` (local)**: `TF_INKLING2_ROUND_PROFILE=1` (default off) — cumulative engine round timing at
   `/metrics` (`engine_rounds_total`, `engine_step/verify/draft_seconds_sum`) for A/B-ing decode changes; off by default, one clock read and a few atomics per round.
 - **Patch `0100` (local)**: `TF_INKLING2_LEARN_ROW_COSTS=1` (default off) — the depth rule prices a shared round's
   rows from the rounds the server has actually run (the engine's built-in per-width least-squares row-cost fit), on top of the
   static `TF_INKLING2_SHARED_COSTS` table. Ported from the DeepSeek-V4.1 recipe's `TF_DS_ALLOCATE_LEARNED`; the ink engine
   carries the machinery, so this is only the inkling2 wiring.
-- **Benchmarking**: Throughput and latency measurements were collected with **[sparkDash](https://github.com/MiaAI-Lab/sparkDash/)**.
+- **Benchmarking**: v1.2 throughput and latency were collected with **[sparkDash](https://github.com/MiaAI-Lab/sparkDash/)**; the v1.3 comparison uses [`tools/bench.py`](tools/bench.py) and [`tools/exact.py`](tools/exact.py).
 
 ### Upstream Projects & Acknowledgements
 

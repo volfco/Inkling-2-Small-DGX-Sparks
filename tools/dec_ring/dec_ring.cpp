@@ -1,7 +1,13 @@
-// Panel V5 R1 (killed 2026-11-30; the kernel was dec_body<1, GROUPED_LOAD, RING_ALL> taking warp_tiles_ring at k2 4 and 8, not kept in the tree): tf_exl3_grouped_dec_1r (2- and 4-bit tiles through the cp.async ring too) against tf_exl3_grouped_dec_1
-// on runWith's item plan (standard mode, 16-member items): z byte-equal and time, gate/up (k 4608 -> n 1152, sk 4, two
-// matrices) and down (k 1152 -> n 4608, sk 1) at decode, verify and prompt-tail rows, 384 experts (weights beyond L2).
-// usage: dec_ring EXPERTS.fatbin
+// Panel V5 R1 follow-up (2026-12-04): byte-compare the shipped grouped-decode variants against each other on
+// runWith's item plan (standard mode, 16-member items), and time them. Pairs:
+//   tf_exl3_grouped_dec_1    vs tf_exl3_grouped_dec_1t    (grid swapped: item on y, 64-col block on x; TF_INKLING2_EXL3_DEC_SWAP)
+//   tf_exl3_grouped_dec_1_si vs tf_exl3_grouped_dec_1t_si (shared-input gate/up; same swap)
+// The z buffers must be byte-equal within each pair; any difference is a bug in the swap or the SI path.
+// This is the gate for the EXL3 kernel work in docs/architecture-memory-optimizations.md (1b): DEC_STAGES ring
+// depth, DEC_SWAP, shared-input. Build the fatbin from the production tree (needs the patches applied) and run:
+//   nvcc -fatbin -O3 --expt-relaxed-constexpr -I$TREE/zig/kernels/cuda -gencode=arch=compute_121,code=sm_121 $TREE/zig/kernels/cuda/exl3_experts.cu -o exl3_experts.fatbin
+//   g++ -O2 -std=c++17 -I/usr/local/cuda/include dec_ring.cpp -L/usr/local/cuda/lib64 -lcuda -o dec_ring && ./dec_ring exl3_experts.fatbin
+// Heredocked 2026-12-04 from the V5 R1 harness (dec_1r vs dec_1, killed 2026-11-30).
 #include <cuda.h>
 #include <algorithm>
 #include <cstdint>
@@ -24,12 +30,20 @@ int main(int argc, char** argv) {
   if (argc < 2) { fprintf(stderr, "usage: %s EXPERTS.fatbin\n", argv[0]); return 2; }
   CK(cuInit(0)); CUdevice dev; CK(cuDeviceGet(&dev, 0)); CUcontext ctx; CK(cuDevicePrimaryCtxRetain(&ctx, dev)); CK(cuCtxSetCurrent(ctx));
   CUmodule mod; CK(cuModuleLoad(&mod, argv[1]));
-  CUfunction f0, f1; CK(cuModuleGetFunction(&f0, mod, "tf_exl3_grouped_dec_1")); CK(cuModuleGetFunction(&f1, mod, "tf_exl3_grouped_dec_1r"));
+  CUfunction f_dec, f_dect, f_decsi, f_decsi_t;
+  CK(cuModuleGetFunction(&f_dec, mod, "tf_exl3_grouped_dec_1"));
+  CK(cuModuleGetFunction(&f_dect, mod, "tf_exl3_grouped_dec_1t"));
+  CK(cuModuleGetFunction(&f_decsi, mod, "tf_exl3_grouped_dec_1_si"));
+  CK(cuModuleGetFunction(&f_decsi_t, mod, "tf_exl3_grouped_dec_1t_si"));
+  const struct { const char* tag; CUfunction a, b; bool swap_b; } pairs[2] = {
+    {"dec_1 vs dec_1t", f_dec, f_dect, true},
+    {"dec_1_si vs dec_1t_si", f_decsi, f_decsi_t, true},
+  };
   CUstream st; CK(cuStreamCreate(&st, CU_STREAM_DEFAULT)); CUevent e0, e1; CK(cuEventCreate(&e0, 0)); CK(cuEventCreate(&e1, 0));
   const int E = 384, slots = 8, M = 16, maxrows = 767, maxP = maxrows * slots;
-  printf("proj     k2  rows   items   dec_1 ms   dec_1r ms   speedup   z\n");
+  printf("pair                       proj     k2  rows   items   base ms   swap ms    speedup   z\n");
   int fails = 0;
-  for (int gu = 1; gu >= 0; --gu) for (int k2 : gu ? std::vector<int>{4, 6} : std::vector<int>{6, 8}) {
+  for (int pair = 0; pair < 2; ++pair) for (int gu = 1; gu >= 0; --gu) for (int k2 : gu ? std::vector<int>{4, 6} : std::vector<int>{6, 8}) {
     const int k = gu ? 4608 : 1152, n = gu ? 1152 : 4608, sk = gu ? 4 : 1, mats = gu ? 2 : 1;
     const size_t words = (size_t)(k / 16) * (n / 16) * 4 * k2;
     CUdeviceptr t[2]; std::vector<long long> tp[2];
@@ -53,23 +67,25 @@ int main(int argc, char** argv) {
       for (int v = 0; v < 2; ++v) {
         GroupedArgs a{x0, mats == 2 ? x1 : x0, tp0, tp1, k2s, k2s, du, dc, dm, z[v], k, n, P, sk, M, slots, nx, mats, 0, 1, E};
         void* args[] = {&a};
-        CUfunction f = v ? f1 : f0;
+        const bool swap = v && pairs[pair].swap_b;
+        CUfunction f = v ? pairs[pair].b : pairs[pair].a;
+        const unsigned gx = swap ? (unsigned)(n / 64) : (unsigned)nx, gy = swap ? (unsigned)nx : (unsigned)(n / 64);
         const size_t zn = (size_t)mats * sk * P * n * 4;
         CK(cuMemsetD8Async(z[v], v ? 0x5a : 0xa5, zn, st));
-        CK(cuLaunchKernel(f, nx, n / 64, mats * sk, 128, 1, 1, 0, st, args, nullptr));
+        CK(cuLaunchKernel(f, gx, gy, mats * sk, 128, 1, 1, 0, st, args, nullptr));
         CK(cuStreamSynchronize(st)); h[v].resize(zn); CK(cuMemcpyDtoH(h[v].data(), z[v], zn));
         best[v] = 1e30f; const int reps = rows <= 16 ? 50 : 10;
-        for (int r = 0; r < 3; ++r) { CK(cuEventRecord(e0, st)); for (int i = 0; i < reps; ++i) CK(cuLaunchKernel(f, nx, n / 64, mats * sk, 128, 1, 1, 0, st, args, nullptr));
+        for (int r = 0; r < 3; ++r) { CK(cuEventRecord(e0, st)); for (int i = 0; i < reps; ++i) CK(cuLaunchKernel(f, gx, gy, mats * sk, 128, 1, 1, 0, st, args, nullptr));
           CK(cuEventRecord(e1, st)); CK(cuEventSynchronize(e1)); float ms; CK(cuEventElapsedTime(&ms, e0, e1)); best[v] = std::min(best[v], ms / reps); }
       }
-      // compare only the z rows the plan wrote (pairs with members): the poisons differ elsewhere
       size_t diff = 0;
       for (int m = 0; m < mats * sk; ++m) for (int p = 0; p < P; ++p) { const size_t o = ((size_t)m * P + p) * n * 4; diff += memcmp(h[0].data() + o, h[1].data() + o, (size_t)n * 4) != 0; }
       fails += diff != 0;
-      printf("%-7s  %2d  %4d  %6d   %8.4f   %8.4f    %5.3fx   %s\n", gu ? "gate/up" : "down", k2, rows, items, best[0], best[1], best[0] / best[1], diff ? "DIFF" : "equal");
+      printf("%-24s %-7s %2d  %4d  %6d   %8.4f   %8.4f    %5.3fx   %s\n", pairs[pair].tag, gu ? "gate/up" : "down", k2, rows, items, best[0], best[1], best[0] / best[1], diff ? "DIFF" : "equal");
       CK(cuMemFree(du)); CK(cuMemFree(dc)); CK(cuMemFree(dm));
     }
-    for (int m = 0; m < mats; ++m) CK(cuMemFree(t[m])); CK(cuMemFree(tp0)); CK(cuMemFree(tp1)); CK(cuMemFree(k2s)); CK(cuMemFree(x0)); CK(cuMemFree(x1)); CK(cuMemFree(z[0])); CK(cuMemFree(z[1]));
+    for (int m = 0; m < mats; ++m) CK(cuMemFree(t[m]));
+    CK(cuMemFree(tp0)); CK(cuMemFree(tp1)); CK(cuMemFree(k2s)); CK(cuMemFree(x0)); CK(cuMemFree(x1)); CK(cuMemFree(z[0])); CK(cuMemFree(z[1]));
   }
   printf("%s\n", fails ? "FAIL: some z differ" : "all z byte-equal");
   return fails != 0;

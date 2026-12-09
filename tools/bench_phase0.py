@@ -1,26 +1,44 @@
 #!/usr/bin/env python3
-"""Phase 0 baseline: greedy coherence + token sha, 1x/4x decode tok/s (T=0 and T=0.7), cold prefill tok/s + TTFT.
+"""Phase 0 baseline: coherence + token sha, 1x/4x decode tok/s (T=0 and T=0.7), cold prefill tok/s + TTFT.
 
-usage: bench_phase0.py [--url http://127.0.0.1:8888] [--reps 3] [--sizes 2048,8192,32768] [--tokens 256]
+usage: bench_phase0.py [--url http://127.0.0.1:8000] [--model NAME] [--reps 3] [--sizes 2048,8192,32768] [--tokens 256]
+Sends the API key from $API_KEY or $API_KEY_FILE (default ~/.local/state/dsv41-tensorfold/api-key) when set.
 Uses the server's own timings (tensorfold.tokens_per_second, prefill_seconds, time_to_first_token). Every prefill
 prompt starts with a fresh random nonce so nothing past the chat template's opening can come from the prompt cache.
 """
 import argparse
 import json
+import os
 import random
 import statistics
 import threading
 import time
 import urllib.request
 
-MODEL = "Inkling-2-Small-Derisked-NVFP4"
+MODEL = os.environ.get("MODEL", "Inkling-2-Small-DERISKED")
+
+
+def auth_headers():
+    """Bearer header when an API key is configured: $API_KEY, else the first non-comment line of
+    $API_KEY_FILE (default ~/.local/state/dsv41-tensorfold/api-key). Empty dict otherwise."""
+    key = os.environ.get("API_KEY", "").strip()
+    if not key:
+        path = os.environ.get("API_KEY_FILE", os.path.expanduser("~/.local/state/dsv41-tensorfold/api-key"))
+        try:
+            with open(path) as f:
+                key = next((x.strip() for x in f if x.strip() and not x.startswith("#")), "")
+        except OSError:
+            key = ""
+        if ":" in key:
+            key = key.split(":", 1)[1].strip()
+    return {"Authorization": f"Bearer {key}"} if key else {}
 WORDS = ("river stone lantern harbor meadow copper signal winter orchard engine valley thread mirror canyon "
          "ledger beacon garden circuit marble falcon prairie compass glacier tunnel violet anchor summit").split()
 
 
 def post(url, body, timeout=3600):
     req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
-                                 {"Content-Type": "application/json"})
+                                 {"Content-Type": "application/json", **auth_headers()})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.load(r)
 
@@ -58,14 +76,17 @@ def decode(url, prompt, streams, tokens, temperature):
 
 
 def main():
+    global MODEL
     p = argparse.ArgumentParser()
-    p.add_argument("--url", default="http://127.0.0.1:8888")
+    p.add_argument("--url", default="http://127.0.0.1:8000")
+    p.add_argument("--model", default=MODEL, help="served model name (default: $MODEL or Inkling-2-Small-DERISKED)")
     p.add_argument("--reps", type=int, default=3)
     p.add_argument("--tokens", type=int, default=256)
     p.add_argument("--sizes", default="2048,8192,32768")
     p.add_argument("--skip-decode", action="store_true")
     p.add_argument("--skip-prefill", action="store_true")
     a = p.parse_args()
+    MODEL = a.model
     url = a.url.rstrip("/").removesuffix("/v1")
 
     r = chat(url, "What is 17 + 25? Answer in one sentence.", 256, 0)
