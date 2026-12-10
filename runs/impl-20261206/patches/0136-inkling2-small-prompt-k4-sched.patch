@@ -1,0 +1,217 @@
+From c02683f825c1f77236c20fed9dbe88507881b0e7 Mon Sep 17 00:00:00 2001
+From: worker <worker@localhost>
+Date: Sun, 6 Dec 2026 20:03:25 -0800
+Subject: [PATCH] 0136 inkling2: TF_INKLING2_EXL3_GU_SCHED counts a prompt
+ expert plan and can start its fullest tiles first
+
+The K4 gate/up prompt kernel is 2.578 s of rank 0's 32K pass, 20.0% of its kernel time (runs/sweep-20261204/
+profile/out-0098/REPORT.md: tf_exl3_prompt_gu_mxfp8_q_k4, 312 calls, 8262.7 us each). Its grid is
+(width/128, maxItems) where maxItems = min(pairs, experts) + pairs/tile bounds the item count from above: at the
+production prompt shape (4,096 rows x 8 slots, 384 experts, 64-member tiles) that is 9 x 897 blocks against the live
+items the router actually plans. Blocks past counts[0] return immediately, and a live item's cost depends on whether
+it carries 1 to 4 groups of 16 members (gu_dispatch's NBF switch). todo.md's item 2 asks whether those dead blocks or
+the tail cost time, and if either does, to compare this grid with GPU scheduling of live tiles, fuller tiles first.
+
+This patch adds the instrument and the ordering arms, all default off:
+
+  TF_INKLING2_EXL3_GU_SCHED=1: tf_exl3_prompt_items_order, one 256-thread block, reads the plan back after
+    experts.route and logs one line a call: live items, the launch bound (so the dead blocks), and how many experts
+    carry 4, 3, 2 or 1 of their 64-member tiles. Nothing else changes; this is the count the item asks for.
+  =2: the same line, and the plan's live items are put in place fullest tile first (a stable bucket sort of the
+    (expert, first, count) triples in place): the item's literal arm.
+  =3: the same line, and the order is fullest expert first, an expert's tiles kept together: the control that
+    separates the tail from tile reuse. A 4,096-row call gives an expert over 64 members two items; today they are
+    adjacent, so the second item's trellis tiles come from L2. Mode 2 moves every expert's second tile after about a
+    gigabyte of other experts' tiles and turns that reuse into DRAM traffic, so 2 against 3 says how much of any
+    change is reuse rather than the tail.
+
+Nothing else moves. The items are independent of each other (each reads its own members and writes its own rows), so
+only which block runs which item changes: every member id, every (expert, first, count) triple, the order inside an
+expert and the MMA order stay the router's, and so do down's fused combine (its counters are per row and column
+block) and every downstream consumer of the plan.
+
+What the numbers say before measuring (NOTES-0136.md): the dead blocks are contiguous and trailing (the plan writes
+exactly counts[0] items), so each costs a block's dispatch and two loads, and the tail is at most one wave. Both are
+under 1.5% of the call, and the kernel's per-call weight traffic (711 live tiles x 2.65 MB at 8262 us) is already at
+about 240 GB/s of the Spark's 273 GB/s. Default 0 leaves today's plan order and grid, and launches nothing.
+
+Bit-expectation: bit-exact.
+---
+ zig/kernels/cuda/inkling2/exl3_mxfp8.cu | 85 +++++++++++++++++++++++++
+ zig/src/families/inkling2/experts.zig   | 14 ++++
+ zig/src/platform/environment.zig        |  1 +
+ zig/src/platform/environment_test.zig   |  1 +
+ 4 files changed, 101 insertions(+)
+
+diff --git a/zig/kernels/cuda/inkling2/exl3_mxfp8.cu b/zig/kernels/cuda/inkling2/exl3_mxfp8.cu
+index b1d6a87f0..17a611083 100644
+--- a/zig/kernels/cuda/inkling2/exl3_mxfp8.cu
++++ b/zig/kernels/cuda/inkling2/exl3_mxfp8.cu
+@@ -3,6 +3,7 @@
+ // decode_tile_p's K-stride) with a single per-row UE8M0 scale; MCG weights decode to FP16 in registers, pack via
+ // cvt.rn.satfinite.e4m3x2.f16x2 (sa=127, scale 1.0), and issue 1x m16n8k32 per 2x FP16 m16n8k16 MMAs.
+ #include <cstdint>
++#include <cstdio>
+ #include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+ #include <cuda_fp8.h>
+@@ -680,3 +681,87 @@ extern "C" __global__ void __launch_bounds__(256) tf_exl3_rot_quant_x_perm16(
+ TF_EXL3_MXFP8_GU(4)
+ TF_EXL3_MXFP8_GU(6)
+ TF_EXL3_MXFP8_DN(8)
++
++// TF_INKLING2_EXL3_GU_SCHED=1: one line a tiled prompt experts call with the plan's live, empty and per-tile counts.
++// =2 and =3 also move the plan's live items in place, fullest first. The items are independent of each other (each
++// reads its own members and writes its own rows), so only which block runs which item changes: every member id, item
++// triple and MMA order stays the router's. One block: the live triples are in registers before anything is written, so
++// the in-place move is safe.
++//
++// The slot an item takes: at mode 2 by its own member count, the fullest tiles first; at mode 3 by its expert's tile
++// count, the same order with an expert's items kept together (a 4,096-row call gives an expert over 64 members two
++// items, and the second one reads tiles the first one just read: mode 2 turns that L2 hit into DRAM traffic, so the two
++// arm times say how much of the change is tile reuse rather than the tail).
++__device__ __forceinline__ int item_slot(const int* items, int i, int n, bool by_expert) {
++    if (!by_expert) {
++        const int b = (items[3 * i + 2] + 15) >> 4;
++        return 4 - (b < 4 ? b : 4);  // 0: 4 or more groups of 16 members, 3: one
++    }
++    const int e = items[3 * i];
++    int s = i;
++    while (s > 0 && items[3 * s - 3] == e) --s;  // the expert's first tile
++    int len = 1;
++    for (int j = s + 1; j < n && items[3 * j] == e; ++j) ++len;
++    return 4 - (len < 4 ? len : 4);  // 0: an expert of 4 or more tiles, 3: one of 1
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_exl3_prompt_items_order(int* items,
++                                                                            const int* __restrict__ counts,
++                                                                            int upper, int mode) {
++    constexpr int CHUNK = 8, THREADS = 256;
++    __shared__ int cursor[4][THREADS];  // a thread's chunk: the slot's counts, then its place
++    __shared__ int tiles[4];
++    const int t = static_cast<int>(threadIdx.x), lo = t * CHUNK, n = counts[0];
++    // shortcut: a plan wider than 2,048 items keeps the router's order and logs nothing; raise CHUNK * THREADS if
++    // some shape ever needs a wider one
++    if (n > THREADS * CHUNK) return;
++    const bool by_expert = mode >= 3;
++    int v[CHUNK][3], sl[CHUNK];
++#pragma unroll
++    for (int j = 0; j < CHUNK; ++j) {
++        const int i = lo + j < n ? lo + j : 0;
++        v[j][0] = items[3 * i + 0];
++        v[j][1] = items[3 * i + 1];
++        v[j][2] = items[3 * i + 2];
++        sl[j] = lo + j < n ? item_slot(items, lo + j, n, by_expert) : 3;
++    }
++#pragma unroll
++    for (int s = 0; s < 4; ++s) {
++        int c = 0;
++#pragma unroll
++        for (int j = 0; j < CHUNK; ++j) c += (lo + j < n && sl[j] == s) ? 1 : 0;
++        cursor[s][t] = c;
++    }
++    __syncthreads();
++    if (t < 4) {
++        int sum = 0;
++        for (int u = 0; u < THREADS; ++u) sum += cursor[t][u];
++        tiles[t] = sum;
++    }
++    __syncthreads();
++    if (t < 4) {
++        int acc = 0;
++        for (int s = 0; s < t; ++s) acc += tiles[s];  // past the fuller slots' items
++        for (int u = 0; u < THREADS; ++u) {
++            const int c = cursor[t][u];
++            cursor[t][u] = acc;
++            acc += c;
++        }
++    }
++    __syncthreads();
++    if (mode >= 2) {
++#pragma unroll
++        for (int s = 0; s < 4; ++s)
++#pragma unroll
++            for (int j = 0; j < CHUNK; ++j)
++                if (lo + j < n && sl[j] == s) {
++                    const int d = cursor[s][t]++;  // the slot's place for this chunk, then the next
++                    items[3 * d + 0] = v[j][0];
++                    items[3 * d + 1] = v[j][1];
++                    items[3 * d + 2] = v[j][2];
++                }
++    }
++    if (t == 0)
++        printf("gu items: %d live of %d (empty %d, experts of 4/3/2/1 tiles %d/%d/%d/%d)\n", n, upper, upper - n,
++               tiles[0], tiles[1], tiles[2], tiles[3]);
++}
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 709ae1983..5a4b1bd89 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -144,6 +144,9 @@ const Mxfp8 = struct {
+     dn_fuse_k4: cuda.Function,
+     dn_fuse_k6: cuda.Function,
+     dn_fuse_k8: cuda.Function,
++    order: cuda.Function, // tf_exl3_prompt_items_order
++    /// TF_INKLING2_EXL3_GU_SCHED (0 off, 1: a call's plan counted, 2: counted and its fullest experts' tiles first).
++    sched: u32,
+ };
+ 
+ /// Core's experts module and the plan kernels of the shared experts image.
+@@ -163,6 +166,7 @@ pub const Kernels = struct {
+         errdefer mod.unload();
+         const fast = if (try fastFromEnv()) try Fast.resolve(main.mod) else null;
+         const mxfp8: ?Mxfp8 = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_PROMPT_MXFP8", true) and try d.currentCapability() >= 120) blk: {
++            const sched = try @import("sys").environment.read(u32, "TF_INKLING2_EXL3_GU_SCHED", 0);
+             var mm = try cuda.Module.load(d, cuda.kernels.inkling2_exl3_mxfp8);
+             errdefer mm.unload();
+             break :blk .{
+@@ -176,8 +180,15 @@ pub const Kernels = struct {
+                 .dn_fuse_k4 = try mm.function("tf_exl3_prompt_down_mxfp8_k4_fuse"),
+                 .dn_fuse_k6 = try mm.function("tf_exl3_prompt_down_mxfp8_k6_fuse"),
+                 .dn_fuse_k8 = try mm.function("tf_exl3_prompt_down_mxfp8_k8_fuse"),
++                .order = try mm.function("tf_exl3_prompt_items_order"),
++                .sched = sched,
+             };
+         } else null;
++        if (mxfp8) |m| if (m.sched > 0) std.log.info("inkling2: TF_INKLING2_EXL3_GU_SCHED={d}: a tiled prompt experts call's live gate/up items {s} (the same bits)", .{ m.sched, switch (m.sched) {
++            1 => "are counted in one line (live, empty, experts of 4/3/2/1 tiles) in the router's order",
++            2 => "go fullest tile first, after one line logged their live, empty and per-tile counts",
++            else => "go fullest expert first, an expert's tiles kept together, after one line logged their live, empty and per-tile counts",
++        } });
+         return .{ .main = main, .mod = mod, .router = try grouped.Router.resolve(mod), .fast = fast, .mxfp8 = mxfp8 };
+     }
+ 
+@@ -435,6 +446,9 @@ fn runPromptWith(e: *const Kernels, f: Fast, s: cuda.Stream, l: ex.Layer, x: u64
+         } else {
+             try go(mx.quant, s, .{ rows, 1, 1 }, 256, .{ sc.xg, xq, xsc, int(rows), int(l.dims) });
+         }
++        // TF_INKLING2_EXL3_GU_SCHED: the plan read back in one line, and at 2 the fullest experts' tiles first (the
++        // items are independent, so this is the same bits: see tf_exl3_prompt_items_order)
++        if (mx.sched >= 1) try go(mx.order, s, .{ 1, 1, 1 }, 256, .{ p.items, p.counts, int(items), @as(i32, @intCast(mx.sched)) });
+         if (use_mx_dn) {
+             const xd_q = sc.xd;
+             const xd_sc = sc.xd + align256(pairs * l.width);
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 941ca5dc4..232a818f7 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -276,6 +276,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_FOLLOW_WINNERS_TRIM", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a following rank keeps a greedy draw's collective and slot updates but leaves the gathered winners' download and merge to rank 0, checking the gather's error at the next ordered synchronization; the same output ids; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MXFP8_CACHE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 with TF_INKLING2_PREFILL_MXFP8 on sm_120: the first layers' prompt q, r and gate stay converted to MXFP8 codes and swizzled scales, read by every pass in place of its slot conversion; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MXFP8_CACHE_LAYERS", .scope = .inkling2, .kind = .u32, .forms = "a whole layer count from 0 to 4294967295 clamped to the model's layers (TF_INKLING2_MXFP8_CACHE's retained layers, about 30 MiB a rank each; unset or 0 is 8; only the flag turns it off)" },
++    .{ .name = "TF_INKLING2_EXL3_GU_SCHED", .scope = .inkling2, .kind = .u32, .max = 3, .forms = "0 to 3 (1: a tiled prompt experts call's live gate/up items are counted before the gate/up kernel in one log line, with the call's empty tiles and the experts that have 4, 3, 2 or 1 of their 64-member tiles; 2 puts the fullest tiles first and 3 the fullest experts first (an expert's tiles kept together), the same bits; unset or blank is 0)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_GRAPHS", .scope = .minimax_m3, .kind = .flag, .forms = "0 or 1 (1 records one-stream decode verify windows as CUDA graphs; default 0)" },
+     .{ .name = "TF_NEMOTRON_RANK", .scope = .nemotron, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 96252c4c9..3badc8ece 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -154,6 +154,7 @@ const valid = [_]Case{
+     .{ .name = "TF_INKLING2_FOLLOW_WINNERS_TRIM", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_MXFP8_CACHE", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_MXFP8_CACHE_LAYERS", .raw = "8", .n = 8 },
++    .{ .name = "TF_INKLING2_EXL3_GU_SCHED", .raw = "2", .n = 2 },
+     .{ .name = "TF_NEMOTRON_RANK", .raw = "0", .n = 0 },
+     .{ .name = "TF_NEMOTRON_WORLD", .raw = "4294967295", .n = 4294967295 },
+     .{ .name = "TF_NEMOTRON_WIDE_ROUNDS", .raw = "0", .n = 0 },

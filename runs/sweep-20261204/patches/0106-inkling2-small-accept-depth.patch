@@ -1,0 +1,102 @@
+From 6799427b944bf439c73d4b149b358eb3123fc8e8 Mon Sep 17 00:00:00 2001
+From: work <work@local>
+Date: Fri, 4 Dec 2026 10:48:03 -0800
+Subject: [PATCH] 0096 inkling2: per-depth draft acceptance counters at
+ /metrics
+
+---
+ zig/src/core/lanes/engine.zig        | 23 +++++++++++++++++++++++
+ zig/src/core/lanes/round_profile.zig | 20 ++++++++++++++++++++
+ zig/src/server/metrics.zig           |  7 +++++++
+ 3 files changed, 50 insertions(+)
+
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 252ec80..19c289d 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -314,6 +314,29 @@ pub const Engine = struct {
+                     var chain_kept: usize = 0;
+                     for (path[1..]) |r| chain_kept += @intFromBool((p.branch_from == 0 or r < p.branch_from) and r < own_end);
+                     try e.rule.observeDepth(win.who(s), std.mem.max(u32, chain), @intCast(chain_kept));
++                    // per-depth proposed/accepted counters (TF_INKLING2_ROUND_PROFILE=1):
++                    // proposed[d] = head rounds with ≥1 drafted row at draft depth d+1 on the table
++                    // (counted once per round regardless of how many rows sat at that depth, trees included).
++                    // accepted[d] = head rounds whose accepted path contained ≥1 row at depth d+1.
++                    // d = 0 is draft depth 1. Rows with depth > 32 ignored. Raw counts; ratios computed at scrape time.
++                    // Covers lone and shared (x2/x4) rounds — conclude() runs per stream.
++                    if (profile_mod.enabled()) {
++                        var prop: [32]bool = @splat(false);
++                        var acc: [32]bool = @splat(false);
++                        for (1..rows) |r| {
++                            const d = ds[r];
++                            if (d >= 1 and d <= 32) prop[d - 1] = true;
++                        }
++                        for (path[1..]) |r| {
++                            const d = ds[r];
++                            if (d >= 1 and d <= 32) acc[d - 1] = true;
++                        }
++                        for (0..32) |d| {
++                            if (prop[d]) profile_mod.proposedAt(@intCast(d));
++                            if (acc[d]) profile_mod.acceptedAt(@intCast(d));
++                        }
++                        profile_mod.headRound();
++                    }
+                 }
+                 var kept_branch: u64 = 0; // the context's graft rows kept, then Recall's
+                 var kept_recall: u64 = 0;
+diff --git a/zig/src/core/lanes/round_profile.zig b/zig/src/core/lanes/round_profile.zig
+index cc0c5a5..2df74b4 100644
+--- a/zig/src/core/lanes/round_profile.zig
++++ b/zig/src/core/lanes/round_profile.zig
+@@ -24,6 +24,12 @@ pub var verify_ns = std.atomic.Value(u64).init(0);
+ pub var draft_calls = std.atomic.Value(u64).init(0);
+ pub var draft_ns = std.atomic.Value(u64).init(0);
+ 
++pub const max_depth = 32;
++
++pub var depth_proposed: [max_depth]std.atomic.Value(u64) = @splat(.init(0));
++pub var depth_accepted: [max_depth]std.atomic.Value(u64) = @splat(.init(0));
++pub var depth_rounds = std.atomic.Value(u64).init(0);
++
+ pub fn step(ns: i128) void {
+     _ = steps.fetchAdd(1, .monotonic);
+     _ = step_ns.fetchAdd(@intCast(@max(0, ns)), .monotonic);
+@@ -38,3 +44,17 @@ pub fn draft(ns: i128) void {
+     _ = draft_calls.fetchAdd(1, .monotonic);
+     _ = draft_ns.fetchAdd(@intCast(@max(0, ns)), .monotonic);
+ }
++
++pub fn proposedAt(d: u32) void {
++    if (d >= max_depth) return;
++    _ = depth_proposed[d].fetchAdd(1, .monotonic);
++}
++
++pub fn acceptedAt(d: u32) void {
++    if (d >= max_depth) return;
++    _ = depth_accepted[d].fetchAdd(1, .monotonic);
++}
++
++pub fn headRound() void {
++    _ = depth_rounds.fetchAdd(1, .monotonic);
++}
+diff --git a/zig/src/server/metrics.zig b/zig/src/server/metrics.zig
+index 1bf633e..979d69c 100644
+--- a/zig/src/server/metrics.zig
++++ b/zig/src/server/metrics.zig
+@@ -245,6 +245,13 @@ pub const Metrics = struct {
+             try gaugef(w, "engine_verify_seconds_sum", "Cumulative wall time inside backend verify (the forward), seconds.", @as(f64, @floatFromInt(rp.verify_ns.load(.monotonic))) / 1e9);
+             try gauge(w, "engine_draft_calls_total", "counter", "Draft batches requested of the drafter.", rp.draft_calls.load(.monotonic));
+             try gaugef(w, "engine_draft_seconds_sum", "Cumulative wall time inside draft requests (DSpark walk, rank 0's share), seconds.", @as(f64, @floatFromInt(rp.draft_ns.load(.monotonic))) / 1e9);
++            try gauge(w, "engine_accept_depth_rounds_total", "counter", "Head rounds with drafts on the table (lone and shared).", rp.depth_rounds.load(.monotonic));
++            try family(w, "engine_accept_depth_proposed", "counter", "Head rounds with at least one drafted row at this depth d+1 (depth=\"0\" is draft depth 1).");
++            for (0..rp.max_depth) |d|
++                try w.print("{s}engine_accept_depth_proposed{{depth=\"{d}\"}} {d}\n", .{ prefix, d, rp.depth_proposed[d].load(.monotonic) });
++            try family(w, "engine_accept_depth_accepted", "counter", "Head rounds whose accepted path contained at least one row at this depth d+1 (depth=\"0\" is draft depth 1).");
++            for (0..rp.max_depth) |d|
++                try w.print("{s}engine_accept_depth_accepted{{depth=\"{d}\"}} {d}\n", .{ prefix, d, rp.depth_accepted[d].load(.monotonic) });
+         }
+     }
+ };
+-- 
+2.56.1
+

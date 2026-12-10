@@ -1,0 +1,2589 @@
+# 0138 (part 5 + audit2, prod series): checkpoint live window + request-derived prompt cuts + drafted-resume fix.
+# Base: production series 6da92592d + repo patches 0121, 0129, 0133, 0139 applied in that order.
+# Part 5: DSpark absorb in 32-row slices anchored at absolute positions, so a row's context KV no longer
+# depends on where the target pass was cut; plus TF_INKLING2_DSPARK_AUDIT (off by default) logging absorb
+# shapes/tap hashes and hold drafts. See NOTES-0138.md Part 5 for what this does and does not fix.
+# Audit2 (this round): the same flag also logs, at the verify grant in lanes/windows.allocate, one
+# "dspark audit grant pos=.. held=.. granted=.. .. chances={..}" line per held head: the chances fed
+# to allocateDrafts (already on the host; no new download/sync), the overhead/plain/row prices and
+# least/cap row bounds fed with them (overheadMs(1,false) as rule_overhead for a lone greedy stream),
+# and the granted width -- so AUDIT.md's anchor-53 cold-vs-resumed grant flip is read, not inferred.
+# Rank 0 only; flag unset: behaviour and output identical (allocation inputs named, not changed).
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 6cc6eca0d..f23b7caf3 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -152,6 +152,9 @@ pub const Info = struct {
+     prefill_step: u32 = 0,
+     /// The minimum distance between template message cuts; exact-start families may keep adjacent turns.
+     prefill_min_chunk: u32 = 256,
++    /// The engine's passes end at Request.chunks alone, so the server names them from the request alone
++    /// (prompt_stable.zig) under this arithmetic; null: the server's own chunk starts, as before.
++    prefill_plan: ?prompt_cache.stable_cuts.Spec = null,
+     /// The engine keeps prompt states between requests, so ``prefilled`` counts the tokens it restored.
+     prompt_cache: bool = false,
+     /// Requests may carry cache_salt: its prompt cache goes by Request.cacheKey() (the lane host's), apart per salt.
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index 527498514..a6f0b06ea 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -314,6 +314,7 @@ pub const LaneHost = struct {
+         h.unlock();
+         if (h.rounds) |rd| rd.vtable.left(rd.ctx, @intFromPtr(job));
+         job.reported();
++        if (h.cache) |store| if (store.availability != null) store.collectExpired();
+         job.cache_promise = .{};
+         h.gpa.free(job.marks);
+         h.gpa.free(job.key);
+@@ -463,6 +464,7 @@ pub const LaneHost = struct {
+         rows_host.prefilled(h, job.request.prompt.len - job.stream.cached, done - began);
+         job.reported();
+         if (h.cache) |store| {
++            if (store.availability != null) store.collectExpired();
+             store.report(job.request.prompt.len, job.stream.cached, store.counts.kept - job.kept0);
+             if (job.request.promptOnly()) {
+                 // never kept, so a repeat of it is not worth noting
+diff --git a/zig/src/core/lanes/drafted.zig b/zig/src/core/lanes/drafted.zig
+index b3b1bf8a6..77fa3b672 100644
+--- a/zig/src/core/lanes/drafted.zig
++++ b/zig/src/core/lanes/drafted.zig
+@@ -163,18 +163,14 @@ pub const Drafted = struct {
+     fn prefill(ptr: *anyopaque, s: *Stream) anyerror!void {
+         const x = self(ptr);
+         if (s.drafts) if (x.target.vtable.prefill_features) |streamed| { // chunk by chunk: no whole prompt's taps held
+-            try x.lanes.ensureUnusedCapacity(x.gpa, 1);
+-            try x.drafter.open(s);
+-            x.lanes.putAssumeCapacity(s, .{});
++            if (!x.drafter.open_after_target) try x.openDrafter(s);
+             errdefer x.dropStream(s);
+             return streamed(x.target.ptr, s, x.drafter.taps(), .{ .ptr = x, .take = take });
+         };
+         try x.target.prefill(s);
+         if (!s.drafts) return;
+         errdefer x.dropStream(s);
+-        try x.lanes.ensureUnusedCapacity(x.gpa, 1); // before open: a stream opened is always one the wrapper releases
+-        try x.drafter.open(s);
+-        x.lanes.putAssumeCapacity(s, .{});
++        try x.openDrafter(s);
+         const ids = s.prompt();
+         const from: usize = s.cached;
+         if (ids.len < from + 2) return;
+@@ -190,11 +186,7 @@ pub const Drafted = struct {
+         if (!s.drafts) return step(x.target.ptr, s, max_rows);
+         errdefer x.dropStream(s);
+         const done = try step(x.target.ptr, s, max_rows);
+-        if (!x.lanes.contains(s)) { // the target's lane is open now: the drafter that keeps its stream's rows finds it
+-            try x.lanes.ensureUnusedCapacity(x.gpa, 1);
+-            try x.drafter.open(s);
+-            x.lanes.putAssumeCapacity(s, .{});
+-        }
++        if (!x.lanes.contains(s)) try x.openDrafter(s);
+         const lane = x.lanes.getPtr(s).?;
+         const from = lane.stepped orelse s.cached; // a resumed pass starts at its kept state
+         const to: u64 = if (done) s.prompt().len else s.fill_at.load(.monotonic);
+@@ -203,9 +195,16 @@ pub const Drafted = struct {
+         return done;
+     }
+ 
++    fn openDrafter(x: *Drafted, s: *Stream) !void {
++        try x.lanes.ensureUnusedCapacity(x.gpa, 1);
++        try x.drafter.open(s);
++        x.lanes.putAssumeCapacity(s, .{});
++    }
++
+     /// A prompt chunk's rows but the prompt's last (absorbed with the first token, as `prefill` leaves it).
+     fn take(ptr: *anyopaque, s: *Stream, f: be.Features, start: u64) anyerror!void {
+         const x = self(ptr);
++        if (!x.lanes.contains(s)) try x.openDrafter(s);
+         const ids = s.prompt();
+         const last = ids.len - 1;
+         if (start >= last) return;
+@@ -390,6 +389,7 @@ pub const Drafted = struct {
+ test "draft_round fuses absorb and hold" {
+     const gpa = std.testing.allocator;
+     const Mock = struct {
++        prefill_bound: bool = false,
+         rounds: u32 = 0,
+         absorbs: u32 = 0,
+         holds: u32 = 0,
+@@ -403,7 +403,9 @@ test "draft_round fuses absorb and hold" {
+         fn facts(_: *anyopaque) dr.Facts {
+             return .{ .depth = 2, .step_ms = 0.5 };
+         }
+-        fn open(_: *anyopaque, _: *Stream) anyerror!void {}
++        fn open(ptr: *anyopaque, _: *Stream) anyerror!void {
++            try std.testing.expect(cast(ptr).prefill_bound);
++        }
+         fn absorb(ptr: *anyopaque, _: []const dr.Absorb) anyerror!void {
+             cast(ptr).absorbs += 1;
+         }
+@@ -421,6 +423,7 @@ test "draft_round fuses absorb and hold" {
+         fn prefill(_: *anyopaque, _: *Stream) anyerror!void {}
+         fn prefillFeatures(ptr: *anyopaque, s: *Stream, _: []const u32, sink: be.FeatureSink) anyerror!void {
+             const m = cast(ptr);
++            m.prefill_bound = true;
+             try sink.take(sink.ptr, s, .{ .buffer = @intFromPtr(&m.rows), .rows = 4, .row_bytes = 4, .space = .host, .dtype = .u32 }, 0);
+         }
+         fn features(ptr: *anyopaque, _: *Stream, _: []const u32, _: u64, n: u32) anyerror!be.Features {
+@@ -441,7 +444,7 @@ test "draft_round fuses absorb and hold" {
+     };
+     var mock: Mock = .{};
+     const target: be.Backend = .{ .ptr = &mock, .vtable = &.{ .prefill = Mock.prefill, .prefill_features = Mock.prefillFeatures, .features = Mock.features, .first = Mock.first, .queue = Mock.queue, .read = Mock.read, .verify = Mock.verify, .keep = Mock.keep, .draft = Mock.draftFn, .release = Mock.release } };
+-    const drafter: dr.Drafter = .{ .ptr = &mock, .vtable = &.{ .taps = Mock.taps, .facts = Mock.facts, .open = Mock.open, .absorb = Mock.absorb, .hold = Mock.hold, .draft_round = Mock.draftRound, .held = Mock.held, .release = Mock.release } };
++    const drafter: dr.Drafter = .{ .open_after_target = true, .ptr = &mock, .vtable = &.{ .taps = Mock.taps, .facts = Mock.facts, .open = Mock.open, .absorb = Mock.absorb, .hold = Mock.hold, .draft_round = Mock.draftRound, .held = Mock.held, .release = Mock.release } };
+     var x = try Drafted.init(gpa, target, drafter);
+     defer x.deinit();
+     var s = try Stream.init(gpa, .{ .id = "dr", .prompt = &.{ 10, 20, 30, 40 }, .max_new = 4 });
+diff --git a/zig/src/core/lanes/drafter.zig b/zig/src/core/lanes/drafter.zig
+index 063ad873e..91e3a19d9 100644
+--- a/zig/src/core/lanes/drafter.zig
++++ b/zig/src/core/lanes/drafter.zig
+@@ -49,6 +49,7 @@ pub const Hold = struct { stream: *Stream, pending: u32, position: u64, depth: u
+ pub const Drafter = struct {
+     kind: []const u8 = "draft model", // descriptive only; the loader identifies the implementation it attached
+     proposal_head: ?*const @import("proposal_head.zig").Service = null,
++    open_after_target: bool = false, // a streamed prefill must bind the target slot before opening the drafter
+     ptr: *anyopaque,
+     vtable: *const VTable,
+ 
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index f0d2322c1..8fb4594db 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -8,6 +8,7 @@ const alloc = @import("allocate.zig");
+ const be = @import("backend.zig");
+ const depth = @import("depth.zig");
+ const trim = @import("trim.zig");
++const shared_price = @import("shared_price.zig");
+ const fill = @import("fill.zig");
+ const shape = @import("shape.zig");
+ const ev = @import("events.zig");
+@@ -260,6 +261,26 @@ pub fn anySampled(plans: []const Plan) bool {
+     return false;
+ }
+ 
++/// The overhead/plain/row prices allocateDrafts is fed: a paired shared price's, else the rule overhead passed in.
++const GrantPrices = struct { overhead: f64, plain: f64, row: f64 };
++
++fn grantPrices(paired: ?shared_price.Price, overhead: f64, row_ms: f64) GrantPrices {
++    if (paired) |p| return .{ .overhead = p.fixed, .plain = p.plain, .row = p.row };
++    return .{ .overhead = overhead, .plain = overhead, .row = row_ms };
++}
++
++/// TF_INKLING2_DSPARK_AUDIT's grant lines (rank 0 only, as the DSpark audit in families/inkling2/dspark.zig):
++/// read once; unset, malformed or a nonzero TF_INKLING2_RANK keeps them off, so behaviour is unchanged.
++fn auditGrant() bool {
++    const S = struct { var on: ?bool = null; };
++    if (S.on) |v| return v;
++    const sys = @import("sys");
++    const rank = sys.environment.read(?u32, "TF_INKLING2_RANK", null) catch null;
++    const on = (sys.environment.read(bool, "TF_INKLING2_DSPARK_AUDIT", false) catch false) and (rank == null or rank.? == 0);
++    S.on = on;
++    return on;
++}
++
+ /// Trim draft prefixes by landing probability to the shared width with the most expected tokens a ms.
+ pub fn allocate(e: *Engine, plans: []Plan) !void {
+     plainCopies(e, plans);
+@@ -311,12 +332,13 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+     }
+     const own = if (live) try lone_costs.prices(e, plans[0]) else untimed;
+     const costs = if (explicit) &untimed else if (live) &own else &e.cfg.shared_costs;
+-    const overhead = if (explicit or live) 0 else e.rule.overheadMs(plans.len, anySampled(plans));
+-    const paired = if (explicit or live) null else e.rule.verifyPrice(plans.len, anySampled(plans));
+-    const counts = if (paired) |p|
+-        try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(plans.len, anySampled(plans)) })
+-    else
+-        try alloc.allocateDrafts(a, fixed, probs, costs, overhead, if (explicit or live) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, anySampled(plans), @max(plans.len, e.cfg.batch_rows)), .{ .row_ms = if (explicit or live) 0 else e.rule.row_cost.extraMs(plans.len, anySampled(plans)), .least_rows = if (explicit or live) 0 else e.rule.row_cost.leastRows(plans.len, anySampled(plans)) });
++    const sampled = anySampled(plans);
++    const overhead = if (explicit or live) 0 else e.rule.overheadMs(plans.len, sampled);
++    const paired = if (explicit or live) null else e.rule.verifyPrice(plans.len, sampled);
++    const prices = grantPrices(paired, overhead, if (explicit or live) 0 else e.rule.row_cost.extraMs(plans.len, sampled));
++    const cap: u64 = if (explicit or live) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, sampled, @max(plans.len, e.cfg.batch_rows));
++    const least: u64 = if (explicit or live) 0 else e.rule.row_cost.leastRows(plans.len, sampled);
++    const counts = try alloc.allocateDrafts(a, fixed, probs, costs, prices.overhead, cap, .{ .plain_ms = prices.plain, .row_ms = prices.row, .least_rows = least });
+     const trial = if (live) lone_costs.probe(e, plans[0]) else null;
+     if (trial) |count| {
+         counts[0] = count;
+@@ -331,6 +353,16 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+         const ms = own.get(1 + @as(i64, counts[0]));
+         try trail.event(e, &.{ f("ev", trail.str("lone-price")), f("stream", trail.str(plans[0].stream.id)), f("rows", trail.int(counts[0] + 1)), f("expected", ev.bits(expected)), f("ms", if (ms) |value| ev.bits(value) else .null), f("probe", .{ .bool = trial != null }) });
+     }
++    if (auditGrant()) {
++        // The 0138 DSpark audit's grant line: the chances this decision was fed (already host probs, no download),
++        // the overhead/plain/row prices and row caps it was fed, and the width it granted, per held head. `pos` is
++        // the plan's position, which is the preceding dspark audit block's anchor for the same stream.
++        const rule_overhead = e.rule.overheadMs(plans.len, sampled);
++        for (plans, counts, probs) |p, c, pr| {
++            if (p.kind != .head) continue;
++            std.log.info("dspark audit grant pos={d} held={d} granted={d} streams={d} sampled={d} mode={s} overhead={d:.3} plain={d:.3} row={d:.3} rule_overhead={d:.3} least={d} cap={d} chances={any}", .{ p.position, p.count(), c, plans.len, @intFromBool(sampled), if (paired != null) "paired" else if (live) "live" else if (explicit) "explicit" else "plain", prices.overhead, prices.plain, prices.row, rule_overhead, least, cap, pr });
++        }
++    }
+     for (plans, counts, probs) |*p, c, pr| {
+         if (p.kind == .head) {
+             p.stream.granted = c;
+@@ -534,6 +566,17 @@ test "a copy is trusted after a long match, or out of the prompt early in the re
+     try std.testing.expect(!trustedCopy(&s)); // out of the prompt, past the reply's first tokens
+ }
+ 
++test "dspark audit grant: paired prices charge fixed/plain/row, unpaired charge the rule overhead and row" {
++    const paired = grantPrices(.{ .plain = 11, .fixed = 22, .row = 33 }, 44, 55);
++    try std.testing.expectEqual(@as(f64, 22), paired.overhead);
++    try std.testing.expectEqual(@as(f64, 11), paired.plain);
++    try std.testing.expectEqual(@as(f64, 33), paired.row);
++    const plain = grantPrices(null, 44, 55);
++    try std.testing.expectEqual(@as(f64, 44), plain.overhead);
++    try std.testing.expectEqual(@as(f64, 44), plain.plain);
++    try std.testing.expectEqual(@as(f64, 55), plain.row);
++}
++
+ /// The head's chance for each held draft, else chain chances from the stream's per-depth acceptance.
+ pub fn nodeChances(e: *Engine, s: *Stream, n: usize) ![]const f64 {
+     const a = e.arena.allocator();
+diff --git a/zig/src/core/prompt_cache.zig b/zig/src/core/prompt_cache.zig
+index c2aa44b0a..59950352b 100644
+--- a/zig/src/core/prompt_cache.zig
++++ b/zig/src/core/prompt_cache.zig
+@@ -13,6 +13,7 @@ const intermediate = @import("prompt_intermediate.zig");
+ const index = @import("prompt_cache_index.zig");
+ const forks = @import("prompt_cache_fork.zig");
+ pub const others = @import("prompt_cache_others.zig");
++pub const stable_cuts = @import("prompt_stable.zig"); // a planned family's cuts from the request alone
+ pub const rows = @import("rows_store.zig");
+ /// A family's copy of one state.
+ pub const Saved = *anyopaque;
+@@ -81,6 +82,8 @@ pub const Rules = @import("prompt_rules.zig").Rules;
+ pub const Eviction = @import("prompt_cache_decay.zig").Policy;
+ 
+ pub const Entry = struct {
++    chunk_starts: []const u32 = &.{}, // owned copy of the producer's explicit starts before at
++
+     image_frame: u32 = 0, // the family frame can affect text rows before the first image
+     image_noted: bool = false, // this conversation prefix already named its image-only RAM retention
+     images: []images.Identity = &.{}, // exact image identities through the keyed prefix, including lookahead
+@@ -106,7 +109,16 @@ pub const Entry = struct {
+     ext: std.ArrayList(*Entry) = .empty, // live extensions born no earlier
+     own: []u32 = &.{}, // the kept prompt's one copy, which `tokens` and at first `last` slice (empty: they own theirs)
+ };
+-pub const Counts = struct { hits: u64 = 0, misses: u64 = 0, kept: u64 = 0, evicted: u64 = 0, refused: u64 = 0, failed: u64 = 0, trimmed: u64 = 0 };
++pub const Counts = struct {
++    hits: u64 = 0,
++    misses: u64 = 0,
++    kept: u64 = 0,
++    evicted: u64 = 0,
++    invalidated: u64 = 0, // evictions initiated by the snapshot's family
++    refused: u64 = 0,
++    failed: u64 = 0,
++    trimmed: u64 = 0,
++};
+ pub const RestoreDetails = @import("prompt_cache_restore.zig").Details;
+ pub const RestoreLog = @import("prompt_cache_restore.zig").Log;
+ /// Where a prompt pass starts and where it stops to keep its state (marks sorted, in `a`).
+@@ -114,6 +126,12 @@ pub const Plan = struct { from: u32 = 0, marks: []const u32 = &.{}, miss: ?@impo
+ /// The borrowed entry a backend restores; the caller must report resumed or release it, even on cancellation.
+ pub const Lookup = struct { entry: ?*Entry = null, marks: []const u32 = &.{}, miss: ?@import("prompt_cache_miss.zig").Miss = null };
+ pub const Store = struct {
++    pub const Availability = enum { ready, busy, stale };
++    // Slot-local families can lose the backing KV rows before the cache evicts their snapshot handle.
++    availability: ?*const fn (*anyopaque, Saved) Availability = null,
++    // A family can keep a more complete snapshot for the same key while a borrower still holds the old one.
++    upgrade: ?*const fn (*anyopaque, Saved, u32) bool = null,
++
+     image_frame: u32 = 0,
+     ring: @import("prompt_cache_miss.zig").Ring = .{}, // recently removed or refused states, a fixed 3 KiB
+     miss_counts: [@import("engine_status.zig").Status.PromptCache.miss_reason_names.len]u64 = @splat(0),
+@@ -150,6 +168,14 @@ pub const Store = struct {
+     pub const lookupUserFrame = images.lookupUserFrame;
+     pub const keepBornFrame = images.keepBornFrame;
+ 
++    pub fn sameChunks(s: *const Store, e: *const Entry, starts: []const u32) bool {
++        return !s.rules.match_chunk_starts or std.mem.eql(u32, e.chunk_starts, cuts.before(starts, e.at));
++    }
++
++    pub fn available(s: *const Store, e: *const Entry) Availability {
++        return if (s.availability) |check| check(s.family.ptr, e.saved) else .ready;
++    }
++
+     pub fn init(gpa: Allocator, family: Snapshots, rules: Rules, budget: u64) Store {
+         return .{ .gpa = gpa, .family = family, .rules = rules, .budget = budget, .eviction = @import("prompt_cache_decay.zig").fromEnv() };
+     }
+@@ -168,6 +194,7 @@ pub const Store = struct {
+         if (s.disk) |r| rows.write.dropped(r, e);
+         s.family.vtable.drop(s.family.ptr, e.saved);
+         s.gpa.free(if (e.own.len > 0) e.own else e.tokens);
++        s.gpa.free(e.chunk_starts);
+         s.gpa.free(e.decode_spans);
+         s.gpa.free(e.images);
+         if (e.own.len == 0 or e.last.ptr != e.own.ptr) s.gpa.free(e.last);
+@@ -206,7 +233,7 @@ pub const Store = struct {
+     /// The live entry `serial` names, borrowed again; null when it has been evicted or expired since.
+     pub fn reborrow(s: *Store, serial: u64) ?*Entry {
+         if (serial == 0) return null; // no entry the index holds has it: an unnumbered one is never lent
+-        for (s.entries.items) |e| if (e.serial == serial and !e.expired) {
++        for (s.entries.items) |e| if (e.serial == serial and !e.expired and s.available(e) == .ready) {
+             e.borrowers += 1;
+             return e;
+         };
+@@ -258,6 +285,7 @@ pub const Store = struct {
+         for (s.entries.items) |e| {
+             if (e.expired or e.salt != s.salt or e.at > at or at - e.at >= s.rules.min_gap or e.tokens.len > prompt.len or !s.usable(e.at, starts)) continue;
+             if (!std.mem.eql(u32, prompt[0..e.tokens.len], e.tokens) or !modes.equal(e.decode_spans, spans, e.at) or !images.matches(s, e)) continue;
++            if (!s.sameChunks(e, starts) or s.available(e) != .ready) continue;
+             if (best == null or e.at > best.?) best = e.at;
+         }
+         return best;
+@@ -525,7 +553,10 @@ pub const Store = struct {
+     /// One log line after a prompt pass: where it resumed, how many states it kept, and what the store holds.
+     pub fn report(s: *const Store, prompt: usize, from: u32, kept: u64) void {
+         if (@import("builtin").is_test) return;
+-        std.log.info("prompt cache: {d} tokens, resumed at {d}, kept {d}; {d} states, {d} MiB and {d} MiB spare of {d} MiB (hits {d}, misses {d}, evicted {d}, refused {d}, failed {d}, trimmed {d})", .{ prompt, from, kept, s.entries.items.len, s.held >> 20, s.spare() >> 20, s.budget >> 20, s.counts.hits, s.counts.misses, s.counts.evicted, s.counts.refused, s.counts.failed, s.counts.trimmed });
++        std.log.info(
++            "prompt cache: {d} tokens, resumed at {d}, kept {d}; {d} states, {d} MiB and {d} MiB spare of {d} MiB (hits {d}, misses {d}, evicted {d}, refused {d}, failed {d}, trimmed {d}); {d} MiB budget free, {d} invalidations",
++            .{ prompt, from, kept, s.entries.items.len, s.held >> 20, s.spare() >> 20, s.budget >> 20, s.counts.hits, s.counts.misses, s.counts.evicted, s.counts.refused, s.counts.failed, s.counts.trimmed, s.room() >> 20, s.counts.invalidated },
++        );
+     }
+ 
+     pub fn fail(s: *Store, at: u32, err: anyerror) bool {
+@@ -559,6 +590,7 @@ test {
+     _ = @import("prompt_cache_fork_test.zig");
+     _ = @import("prompt_cache_give_test.zig");
+     _ = @import("prompt_cache_lifetime_test.zig");
++    _ = @import("prompt_cache_stable_test.zig");
+     _ = @import("prompt_cache_scan_test.zig");
+     _ = @import("learned_fault_test.zig");
+     _ = modes;
+diff --git a/zig/src/core/prompt_cache_index.zig b/zig/src/core/prompt_cache_index.zig
+index b568589e4..94ff25c41 100644
+--- a/zig/src/core/prompt_cache_index.zig
++++ b/zig/src/core/prompt_cache_index.zig
+@@ -11,7 +11,7 @@ pub fn find(s: *pc.Store, prompt: []const u32, starts: []const u32, spans: []con
+         const n = e.tokens.len;
+         if (prompt[n - 1] != e.tokens[n - 1] or !std.mem.eql(u32, prompt[0..n], e.tokens)) continue;
+         if (!modes.equal(e.decode_spans, spans, e.at) or !@import("cache_images.zig").matches(s, e)) continue;
+-        return e;
++        if (s.sameChunks(e, starts) and s.available(e) == .ready) return e;
+     }
+     return null;
+ }
+diff --git a/zig/src/core/prompt_cache_keep.zig b/zig/src/core/prompt_cache_keep.zig
+index 52aaf3f49..50b0db3ae 100644
+--- a/zig/src/core/prompt_cache_keep.zig
++++ b/zig/src/core/prompt_cache_keep.zig
+@@ -19,7 +19,12 @@ pub fn keepBorn(s: *Store, prompt: []const u32, born: u32, at: u32, owner: ?*any
+     if (at == 0 or n > prompt.len or s.hold) return false;
+     s.clock += 1;
+     const shared = std.mem.indexOfScalar(u64, s.shared_keys.items, sharedKey(prompt[0..n])) != null;
+-    for (s.entries.items) |e| if (!e.expired and e.salt == s.salt and e.at == at and std.mem.eql(u32, e.tokens, prompt[0..n]) and modes.equal(e.decode_spans, spans, at) and images.matches(s, e)) {
++    var upgrade: ?u64 = null;
++    for (s.entries.items) |e| if (!e.expired and e.salt == s.salt and e.at == at and std.mem.eql(u32, e.tokens, prompt[0..n]) and modes.equal(e.decode_spans, spans, at) and images.matches(s, e) and s.sameChunks(e, starts)) {
++        if (s.upgrade) |better| if (better(s.family.ptr, e.saved, at)) {
++            upgrade = e.serial;
++            break;
++        };
+         e.used = e.seen.touch(s.clock); // the same state again: no copy
+         e.shared = e.shared or shared;
+         @import("prompt_cache_decay.zig").kept(s, e, prompt);
+@@ -32,8 +37,13 @@ pub fn keepBorn(s: *Store, prompt: []const u32, born: u32, at: u32, owner: ?*any
+     var owns_images = true;
+     defer if (owns_images) s.gpa.free(image_ids);
+     const decoded = modes.prefix(s.gpa, spans, at) catch |err| return s.fail(at, err);
+-    var owns_decoded = true;
+-    defer if (owns_decoded) s.gpa.free(decoded);
++    var owns_metadata = true;
++    defer if (owns_metadata) s.gpa.free(decoded);
++    const chunk_starts = if (s.rules.match_chunk_starts)
++        s.gpa.dupe(u32, @import("prompt_cuts.zig").before(starts, at)) catch |err| return s.fail(at, err)
++    else
++        &.{};
++    defer if (owns_metadata) s.gpa.free(chunk_starts);
+     const bytes = s.family.vtable.bytes(s.family.ptr, at);
+     if (bytes > s.budget or s.most == 0) {
+         s.counts.refused += 1;
+@@ -86,8 +96,8 @@ pub fn keepBorn(s: *Store, prompt: []const u32, born: u32, at: u32, owner: ?*any
+         return s.fail(at, err);
+     };
+     const charged = if (s.family.vtable.charged) |f| f(s.family.ptr, saved) else bytes;
+-    e.* = .{ .salt = s.salt, .image_noted = image_noted, .tokens = last[0..n], .images = image_ids, .image_frame = s.image_frame, .decode_spans = decoded, .at = at, .saved = saved, .bytes = charged, .born = born, .used = s.clock, .seen = .of(s, last[0..n], decoded, starts, at), .last = last, .shared = shared, .rewind = at == s.active_rewind_at and sharedKey(last[0..n]) == s.active_rewind_key, .intermediate = @import("prompt_intermediate.zig").is(s.rules, prompt.len, at), .own = last };
+-    owns_decoded = false;
++    e.* = .{ .chunk_starts = chunk_starts, .salt = s.salt, .image_noted = image_noted, .tokens = last[0..n], .images = image_ids, .image_frame = s.image_frame, .decode_spans = decoded, .at = at, .saved = saved, .bytes = charged, .born = born, .used = s.clock, .seen = .of(s, last[0..n], decoded, starts, at), .last = last, .shared = shared, .rewind = at == s.active_rewind_at and sharedKey(last[0..n]) == s.active_rewind_key, .intermediate = @import("prompt_intermediate.zig").is(s.rules, prompt.len, at), .own = last };
++    owns_metadata = false;
+     owns_images = false;
+     index.add(s, e) catch {
+         s.free(e);
+@@ -97,6 +107,14 @@ pub fn keepBorn(s: *Store, prompt: []const u32, born: u32, at: u32, owner: ?*any
+     @import("prompt_cache_decay.zig").kept(s, e, prompt);
+     s.held += charged;
+     s.counts.kept += 1;
++    if (upgrade) |serial| {
++        for (s.entries.items) |old| {
++            if (old.serial != serial) continue;
++            s.expired(old.saved);
++            break;
++        }
++        s.collectExpired();
++    }
+     if (shared) learned.learn(s, e, starts);
+     if (s.disk) |r| rows.write.queued(r, e, starts);
+     if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.held); // spare storage only within the budget's room
+diff --git a/zig/src/core/prompt_cache_lifetime.zig b/zig/src/core/prompt_cache_lifetime.zig
+index 6e9fb2190..7fccdc4b0 100644
+--- a/zig/src/core/prompt_cache_lifetime.zig
++++ b/zig/src/core/prompt_cache_lifetime.zig
+@@ -5,18 +5,23 @@ const pc = @import("prompt_cache.zig");
+ /// Called inside backend operations: no destruction, allocation, or peer command is allowed here.
+ pub fn expired(s: *pc.Store, saved: pc.Saved) void {
+     for (s.entries.items) |e| if (e.saved == saved and !e.expired) {
+-        e.expired = true;
+-        e.removed_as = .expired;
+-        s.counts.evicted += 1;
+-        return;
++        return invalidate(s, e);
+     };
+ }
+ 
++fn invalidate(s: *pc.Store, e: *pc.Entry) void {
++    e.expired = true;
++    e.removed_as = .expired;
++    s.counts.evicted += 1;
++    s.counts.invalidated += 1;
++}
++
+ /// Reclaim invalid entries between backend operations, keeping every outstanding lookup alive.
+ pub fn collect(s: *pc.Store) void {
+     var i: usize = 0;
+     while (i < s.entries.items.len) {
+         const e = s.entries.items[i];
++        if (!e.expired and s.availability != null and s.available(e) == .stale) invalidate(s, e);
+         if (e.expired and e.borrowers == 0) s.remove(i) else i += 1;
+     }
+ }
+diff --git a/zig/src/core/prompt_cache_lifetime_test.zig b/zig/src/core/prompt_cache_lifetime_test.zig
+index cc110ddef..f11a8bcbb 100644
+--- a/zig/src/core/prompt_cache_lifetime_test.zig
++++ b/zig/src/core/prompt_cache_lifetime_test.zig
+@@ -159,3 +159,81 @@ test "an expired state reaches the eviction-only disk store before RAM releases
+     try std.testing.expectEqual(@as(usize, 0), x.s.entries.items.len);
+     try std.testing.expectEqual(@as(usize, 1), x.r.states.items.len);
+ }
++
++test "a busy or stale descendant leaves its live branch prefix available" {
++    var arena: std.heap.ArenaAllocator = .init(a);
++    defer arena.deinit();
++    var f: Fake = .{ .gpa = a };
++    var s = pc.Store.init(a, f.snapshots(), .{ .min_prompt = 0 }, 1000);
++    defer s.deinit();
++    _ = f.pass(&s, &prompt, try s.begin(arena.allocator(), &prompt, 4, &.{}, &.{}, null, &.{}));
++    _ = f.pass(&s, &prompt, try s.begin(arena.allocator(), &prompt, 8, &.{}, &.{}, null, &.{}));
++    const deep = (try s.lookup(arena.allocator(), &prompt, 8, &.{}, &.{}, &.{})).entry.?;
++    try std.testing.expectEqual(@as(u32, 8), deep.at);
++    s.availability = struct {
++        fn check(ptr: *anyopaque, saved: pc.Saved) pc.Store.Availability {
++            const fake: *Fake = @ptrCast(@alignCast(ptr));
++            const state: *Fake.State = @ptrCast(@alignCast(saved));
++            if (state.at != 8) return .ready;
++            return if (fake.fail_restore) .stale else .busy;
++        }
++    }.check;
++    s.collectExpired();
++    try std.testing.expect(!deep.expired);
++    try std.testing.expectEqual(@as(u64, 212), s.held);
++    try std.testing.expectEqual(@as(u64, 0), s.counts.invalidated);
++    try std.testing.expect(s.reborrow(deep.serial) == null);
++    try std.testing.expectEqual(@as(u32, 4), s.find(&prompt, &.{}, &.{}).?.at);
++    f.fail_restore = true;
++    s.collectExpired();
++    try std.testing.expect(deep.expired);
++    try std.testing.expectEqual(@as(usize, 2), f.live);
++    try std.testing.expectEqual(@as(u64, 212), s.held); // the outstanding borrower still holds its charge
++    s.release(deep);
++    try std.testing.expectEqual(@as(usize, 1), f.live);
++    try std.testing.expectEqual(@as(u64, 104), s.held);
++    try std.testing.expectEqual(@as(u64, 896), s.room());
++    try std.testing.expectEqual(@as(u64, 1), s.counts.invalidated);
++    try std.testing.expectEqual(@as(u64, 1), s.counts.evicted);
++    try std.testing.expectEqual(@as(u64, 0), s.counts.failed);
++    try std.testing.expectEqual(@as(u32, 4), s.find(&prompt, &.{}, &.{}).?.at);
++}
++
++test "equal prefix tokens and restore depth with different producer chunk starts" {
++    var f: Fake = .{ .gpa = a };
++    var s = pc.Store.init(a, f.snapshots(), .{ .planned = true, .match_chunk_starts = true }, 1000);
++    defer s.deinit();
++    const first = [_]u32{ 2, 6, 8 };
++    const second = [_]u32{ 3, 6, 9 };
++    f.at = 6;
++    try std.testing.expect(s.keep(&prompt, 6, null, &first, &.{}));
++    try std.testing.expect(s.find(&prompt, &second, &.{}) == null);
++    try std.testing.expect(s.keep(&prompt, 6, null, &second, &.{}));
++    try std.testing.expectEqual(@as(usize, 2), f.live);
++    try std.testing.expect(s.find(&prompt, &first, &.{}) != s.find(&prompt, &second, &.{}));
++    try std.testing.expect(s.find(&prompt, &.{ 2, 6, 9 }, &.{}) == s.find(&prompt, &first, &.{}));
++}
++
++test "a complete duplicate supersedes a borrowed checkpoint without dropping its handle early" {
++    var arena: std.heap.ArenaAllocator = .init(a);
++    defer arena.deinit();
++    var f: Fake = .{ .gpa = a };
++    var s = pc.Store.init(a, f.snapshots(), .{ .min_prompt = 0 }, 1000);
++    defer s.deinit();
++    _ = f.pass(&s, &prompt, try s.begin(arena.allocator(), &prompt, 4, &.{}, &.{}, null, &.{}));
++    const borrowed = (try s.lookup(arena.allocator(), &prompt, 4, &.{}, &.{}, &.{})).entry.?;
++    s.upgrade = struct {
++        fn better(_: *anyopaque, _: pc.Saved, _: u32) bool {
++            return true;
++        }
++    }.better;
++    const held = s.held;
++    _ = f.pass(&s, &prompt, .{ .marks = &.{4} });
++    const current = s.find(&prompt, &.{}, &.{}).?;
++    try std.testing.expect(current != borrowed and borrowed.expired);
++    try std.testing.expectEqual(@as(usize, 2), f.live);
++    try std.testing.expectEqual(held * 2, s.held);
++    s.release(borrowed);
++    try std.testing.expectEqual(@as(usize, 1), f.live);
++    try std.testing.expectEqual(held, s.held);
++}
+diff --git a/zig/src/core/prompt_cache_stable_test.zig b/zig/src/core/prompt_cache_stable_test.zig
+new file mode 100644
+index 000000000..6e50849a7
+--- /dev/null
++++ b/zig/src/core/prompt_cache_stable_test.zig
+@@ -0,0 +1,289 @@
++//! A request-derived plan (prompt_stable.zig) against the store: a reply's passes never depend on what is kept.
++const std = @import("std");
++const pc = @import("prompt_cache.zig");
++const cuts = @import("prompt_cuts.zig");
++const stable = @import("prompt_stable.zig");
++const Fake = @import("prompt_cache_fake.zig").Fake;
++const a = std.testing.allocator;
++
++// Inkling 2 at TF_INKLING2_PROMPT_ROWS=4096 with its tail merge: 4,096-row passes, 2,048 before a tail under 128.
++const spec: stable.Spec = .{ .step = 4096, .half = 2048, .tiled = 128, .inner = 2048 };
++// Its store under TF_INKLING2_STABLE_PREFILL (cuda_snaps.passRules and native.configurePromptCache).
++const rules: pc.Rules = .{ .lookahead = 1, .min_prompt = 0, .fork = true, .chunk = 2048, .planned = true, .match_chunk_starts = true, .grid = 4096 };
++// The served fixture: 11 template tokens open every conversation, and the first user's text starts at token 12.
++const first: u32 = 11;
++
++/// Inkling 2's passAt and tailAt (families/inkling2/engine.zig): the passes production takes under the store's marks.
++fn production(arena: std.mem.Allocator, len: u32, marks: []const u32) ![]const u32 {
++    var out: std.ArrayList(u32) = .empty;
++    var at: u32 = 0;
++    while (at < len) {
++        var n: u32 = spec.step;
++        for (marks) |m| {
++            if (m > at and m - at < n) n = m - at;
++        }
++        const marked = std.mem.indexOfScalar(u32, marks, at + n) != null;
++        if (n == 2 * spec.half and len > at + n and !marked and len - at - n < spec.tiled) n = spec.half;
++        n = @min(n, len - at);
++        try out.append(arena, n);
++        at += n;
++    }
++    return out.items;
++}
++
++/// prompt_interior.cut for one user message whose text starts at `user` and ends at `end`, under the server's
++/// 2,048-token starts from 0 (a roomy cache keeps it).
++fn interiorMark(user: u32, end: u32) u32 {
++    if (end - user < 8192) return 0;
++    const limit = end - 2048 - 1;
++    return limit - limit % 2048;
++}
++
++fn expectAscending(plan: []const u32, len: u32) !void {
++    var last: u32 = 0;
++    for (plan) |c| {
++        try std.testing.expect(c > last and c < len and c - last <= spec.step);
++        last = c;
++    }
++    try std.testing.expect(len - last <= spec.step);
++}
++
++test "stable plan: a single message cold takes the passes a roomy cache gives it" {
++    var arena_state: std.heap.ArenaAllocator = .init(a);
++    defer arena_state.deinit();
++    const arena = arena_state.allocator();
++    // the served fixtures: 6.7K turn 1, a 33-token prompt, the 8K and 32K cells
++    const cases = [_]struct { len: u32, want: []const u32 }{
++        .{ .len = 6746, .want = &.{ 11, 4096, 2638, 1 } },
++        .{ .len = 33, .want = &.{ 11, 21, 1 } },
++        .{ .len = 7879, .want = &.{ 11, 4096, 3771, 1 } },
++        .{ .len = 31441, .want = &.{ 11, 4096, 4096, 4096, 4096, 4096, 4096, 4085, 2768, 1 } },
++        .{ .len = 4200, .want = &.{ 11, 2048, 2140, 1 } }, // 93 rows past the full pass: the tail merge
++        .{ .len = 4108, .want = &.{ 11, 4096, 1 } }, // the full pass ends at the history's mark: no merge
++    };
++    for (cases) |c| {
++        const plan = try stable.plan(arena, spec, .{ .len = c.len, .end = c.len - 1, .first = first });
++        try std.testing.expectEqualSlices(u32, c.want, try stable.widths(arena, spec.step, 0, c.len, plan));
++    }
++    // every length through three full passes, then long messages across the interior state's 2,048 buckets
++    var len: u32 = first + 3;
++    while (len < 40000) : (len += if (len < 3 * 4096 + 400) 1 else 37) {
++        const end = len - 1;
++        const inside = interiorMark(first + 1, end);
++        const marks: []const u32 = if (inside > 0) &.{ first, inside, end } else &.{ first, end };
++        const plan = try stable.plan(arena, spec, .{ .len = len, .end = end, .first = first });
++        try expectAscending(plan, len);
++        try std.testing.expectEqualSlices(u32, try production(arena, len, marks), try stable.widths(arena, spec.step, 0, len, plan));
++        _ = arena_state.reset(.retain_capacity);
++    }
++}
++
++test "stable plan: a prompt with no boundary passes as the engine's own grid and tail merge" {
++    var arena_state: std.heap.ArenaAllocator = .init(a);
++    defer arena_state.deinit();
++    const arena = arena_state.allocator();
++    var len: u32 = 1;
++    while (len < 3 * 4096 + 400) : (len += 1) {
++        const plan = try stable.plan(arena, spec, .{ .len = len });
++        try std.testing.expectEqualSlices(u32, try production(arena, len, &.{}), try stable.widths(arena, spec.step, 0, len, plan));
++        _ = arena_state.reset(.retain_capacity);
++    }
++    try std.testing.expectEqualSlices(u32, &.{ 4096, 6144 }, try stable.plan(arena, spec, .{ .len = 8192 + 127 }));
++    try std.testing.expectEqual(@as(usize, 4096), stable.rows(4096, 4096, &.{})); // a request that names no cut
++    try std.testing.expectEqual(@as(usize, 2048), stable.rows(4096, 11, &.{ 11, 2059, 6745 }));
++    try std.testing.expectEqual(@as(usize, 4096), stable.rows(4096, 6745, &.{ 11, 2059, 6745 }));
++}
++
++/// A conversation's request after `turns` replies: the first user message of `one` tokens, then each turn a reply
++/// of `reply` tokens and a user message of `user` tokens. No generation suffix: the history is the prompt less one.
++fn conversation(arena: std.mem.Allocator, one: u32, turns: u32, reply: u32, user: u32) !stable.Rendered {
++    const assistants = try arena.alloc(u32, turns);
++    const messages = try arena.alloc(u32, 2 * turns);
++    var len = one;
++    for (0..turns) |t| {
++        assistants[t] = len;
++        messages[2 * t] = len;
++        messages[2 * t + 1] = len + reply;
++        len += reply + user;
++    }
++    return .{ .len = len, .history_len = len - 1, .first_text = first + 1, .assistants = assistants, .messages = messages, .back = 1 };
++}
++
++test "stable plan: every request that shares a turn cuts the rows before its end alike" {
++    var arena_state: std.heap.ArenaAllocator = .init(a);
++    defer arena_state.deinit();
++    const arena = arena_state.allocator();
++    const replies = [_]u32{ 5, 300, 5000 };
++    const users = [_]u32{ 10, 400, 9000 };
++    // first messages around every tail window of two full passes, and the 32K fixture's
++    var one: u32 = first + 3;
++    while (one < 31442) : (one += if (one < 2 * 4096 + 300) 1 else 3329) {
++        const cold = try stable.of(arena, spec, try conversation(arena, one, 0, 0, 0));
++        for (replies) |reply| for (users) |user| {
++            var before = cold;
++            var end = one - 1; // the turn's history: where its reply's state is kept
++            for (1..4) |turns| {
++                const r = try conversation(arena, one, @intCast(turns), reply, user);
++                const plan = try stable.of(arena, spec, r);
++                try expectAscending(plan, r.len);
++                // the turn before kept its state at `end` under `before`: this one cuts there, and alike below it
++                try std.testing.expect(std.mem.indexOfScalar(u32, plan, end) != null);
++                try std.testing.expectEqualSlices(u32, cuts.before(before, end), cuts.before(plan, end));
++                // so its pass resumed there is the tail of its pass from 0
++                const whole = try stable.widths(arena, spec.step, 0, r.len, plan);
++                const resumed = try stable.widths(arena, spec.step, end, r.len, plan);
++                try std.testing.expectEqualSlices(u32, whole[whole.len - resumed.len ..], resumed);
++                before = plan;
++                end = r.history_len;
++            }
++        };
++        _ = arena_state.reset(.retain_capacity);
++    }
++}
++
++test "stable plan: a boundary that opens no reply is cut only away from the one before" {
++    var arena_state: std.heap.ArenaAllocator = .init(a);
++    defer arena_state.deinit();
++    const arena = arena_state.allocator();
++    // the served turn 2: a 10-token reply and an 18-token user message after 6,746 tokens
++    const near = try stable.of(arena, spec, .{ .len = 6774, .history_len = 6773, .first_text = 12, .assistants = &.{6746}, .messages = &.{ 6746, 6756 }, .back = 1 });
++    try std.testing.expectEqualSlices(u32, &.{ 11, 4107, 6745, 6773 }, near);
++    try std.testing.expectEqualSlices(u32, &.{ 28, 1 }, try stable.widths(arena, spec.step, 6745, 6774, near));
++    // a 300-token reply: the state before the user's message serves an edit of it
++    const far = try stable.of(arena, spec, .{ .len = 7074, .history_len = 7073, .first_text = 12, .assistants = &.{6746}, .messages = &.{ 6746, 7046 }, .back = 1 });
++    try std.testing.expectEqualSlices(u32, &.{ 11, 4107, 6745, 7045, 7073 }, far);
++    // no assistant header known: every message start is a boundary
++    const every = try stable.of(arena, spec, .{ .len = 6774, .history_len = 6773, .first_text = 12, .messages = &.{ 6746, 6756 }, .back = 1, .every = true });
++    try std.testing.expectEqualSlices(u32, &.{ 11, 4107, 6745, 6755, 6773 }, every);
++    // a message start before the first user's text (the system block's end) is no cut
++    const system = try stable.of(arena, spec, .{ .len = 900, .history_len = 899, .first_text = 612, .messages = &.{600}, .back = 1 });
++    try std.testing.expectEqualSlices(u32, &.{ 611, 899 }, system);
++    // an image prompt: no message starts and no user text start, the reply headers in its tokens alone
++    const image = try stable.of(arena, spec, .{ .len = 9000, .history_len = 8999, .assistants = &.{ 5000, 5100 }, .back = 1 });
++    try std.testing.expectEqualSlices(u32, &.{ 4096, 4999, 5099, 8999 }, image);
++}
++
++/// The lane backend's prompt pass (Inkling 2's prefillWith): restore the looked-up state, keep at each marked
++/// pass start, and take each pass's rows from the request's cuts. The state's sum reads every pass's width, as
++/// the kernels' arithmetic does.
++const Pass = struct { from: u32, widths: []const u32, sum: u64 };
++
++fn pass(s: *pc.Store, f: *Fake, arena: std.mem.Allocator, prompt: []const u32, r: stable.Rendered, rewind_len: u32) !Pass {
++    const plan = try stable.of(arena, spec, r);
++    const l = try s.lookupUser(arena, prompt, @intCast(prompt.len), r.history_len, rewind_len, r.history_len, &.{}, plan, &.{});
++    var from: u32 = 0;
++    f.at, f.sum = .{ 0, 0 };
++    if (l.entry) |e| {
++        try s.family.vtable.restore(s.family.ptr, null, e.saved);
++        from = e.at;
++        s.resumed(e, prompt, true);
++    }
++    var widths: std.ArrayList(u32) = .empty;
++    var at = from;
++    while (at < prompt.len) {
++        f.at = at;
++        if (at != from and std.mem.indexOfScalar(u32, l.marks, at) != null) _ = s.keep(prompt, at, null, plan, &.{});
++        const n: u32 = @intCast(@min(stable.rows(spec.step, at, plan), prompt.len - at));
++        f.sum = f.sum *% 1000003 +% n;
++        for (prompt[at..][0..n]) |t| f.sum = f.sum *% 31 +% t;
++        try widths.append(arena, n);
++        at += n;
++    }
++    return .{ .from = from, .widths = widths.items, .sum = f.sum };
++}
++
++/// `len` tokens: the template's 12, then text all its own under `seed`.
++fn tokens(arena: std.mem.Allocator, len: u32, seed: u32) ![]u32 {
++    const out = try arena.alloc(u32, len);
++    for (out, 0..) |*t, i| t.* = if (i < first + 1) @intCast(200000 + i) else @intCast(seed * 7919 + i % 251);
++    return out;
++}
++
++test "stable prefill: the short shared prefix is kept and hit, and a second turn resumes the first's end" {
++    var arena_state: std.heap.ArenaAllocator = .init(a);
++    defer arena_state.deinit();
++    const arena = arena_state.allocator();
++    var f: Fake = .{ .gpa = a };
++    var s = pc.Store.init(a, f.snapshots(), rules, 1 << 20);
++    defer s.deinit();
++    // turn 1 of the served fixture, cold
++    const turn2 = try tokens(arena, 6774, 1);
++    turn2[6746] = 200020; // the reply's header
++    turn2[6756] = 200010; // the second user message's
++    const one = try pass(&s, &f, arena, turn2[0..6746], .{ .len = 6746, .history_len = 6745, .first_text = 12, .back = 1 }, 12);
++    try std.testing.expectEqual(@as(u32, 0), one.from);
++    try std.testing.expectEqualSlices(u32, &.{ 11, 4096, 2638, 1 }, one.widths);
++    try std.testing.expectEqual(@as(usize, 2), s.entries.items.len); // before the user's text, and the history's end
++    // another conversation's short prompt resumes the 11 template tokens
++    const short = try pass(&s, &f, arena, try tokens(arena, 33, 2), .{ .len = 33, .history_len = 32, .first_text = 12, .back = 1 }, 12);
++    try std.testing.expectEqual(@as(u32, 11), short.from);
++    try std.testing.expectEqualSlices(u32, &.{ 21, 1 }, short.widths);
++    try std.testing.expectEqual(@as(u64, 1), s.counts.hits);
++    // turn 2 resumes turn 1's end, not the grid cut under it
++    const second: stable.Rendered = .{ .len = 6774, .history_len = 6773, .first_text = 12, .assistants = &.{6746}, .messages = &.{ 6746, 6756 }, .back = 1 };
++    const two = try pass(&s, &f, arena, turn2, second, 6758);
++    try std.testing.expectEqual(@as(u32, 6745), two.from);
++    try std.testing.expectEqualSlices(u32, &.{ 28, 1 }, two.widths);
++    try std.testing.expectEqual(@as(u64, 2), s.counts.hits);
++    // the same request on an empty cache takes the same passes: the same state
++    var g: Fake = .{ .gpa = a };
++    var empty = pc.Store.init(a, g.snapshots(), rules, 1 << 20);
++    defer empty.deinit();
++    const cold = try pass(&empty, &g, arena, turn2, second, 6758);
++    try std.testing.expectEqual(@as(u32, 0), cold.from);
++    try std.testing.expectEqualSlices(u32, &.{ 11, 4096, 2638, 28, 1 }, cold.widths);
++    try std.testing.expectEqual(cold.sum, two.sum);
++    // and again once the cache is full of other conversations' states: a store with no room keeps nothing
++    var h: Fake = .{ .gpa = a };
++    var full = pc.Store.init(a, h.snapshots(), rules, 50);
++    defer full.deinit();
++    const refused = try pass(&full, &h, arena, turn2, second, 6758);
++    try std.testing.expectEqual(@as(usize, 0), full.entries.items.len);
++    try std.testing.expectEqualSlices(u32, cold.widths, refused.widths);
++    try std.testing.expectEqual(cold.sum, refused.sum);
++}
++
++test "stable prefill: a state resumes only under its producer's cuts" {
++    var arena_state: std.heap.ArenaAllocator = .init(a);
++    defer arena_state.deinit();
++    const arena = arena_state.allocator();
++    var f: Fake = .{ .gpa = a };
++    var s = pc.Store.init(a, f.snapshots(), rules, 1 << 20);
++    defer s.deinit();
++    const prompt = try tokens(arena, 6774, 1);
++    const second: stable.Rendered = .{ .len = 6774, .history_len = 6773, .first_text = 12, .assistants = &.{6746}, .back = 1 };
++    const plan = try stable.of(arena, spec, second);
++    // a state at the first turn's end whose pass cut on the bare grid (no cut before the user's text)
++    f.at = 6745;
++    try std.testing.expect(s.keep(prompt[0..6746], 6745, null, &.{ 4096, 6745 }, &.{}));
++    try std.testing.expect(s.find(prompt, plan, &.{}) == null);
++    const cold = try pass(&s, &f, arena, prompt, second, 0);
++    try std.testing.expectEqual(@as(u32, 0), cold.from);
++    // the pass kept its own state at the turn's end beside it; the request now resumes that one
++    const again = try pass(&s, &f, arena, prompt, second, 0);
++    try std.testing.expectEqual(@as(u32, 6773), again.from);
++    try std.testing.expectEqual(cold.sum, again.sum);
++    try std.testing.expectEqualSlices(u32, &.{ 11, 4107 }, s.find(prompt[0..6746], try stable.of(arena, spec, .{ .len = 6746, .history_len = 6745, .first_text = 12, .back = 1 }), &.{}).?.chunk_starts);
++}
++
++test "stable prefill: a long message's interior state serves another question on the same document" {
++    var arena_state: std.heap.ArenaAllocator = .init(a);
++    defer arena_state.deinit();
++    const arena = arena_state.allocator();
++    var f: Fake = .{ .gpa = a };
++    var s = pc.Store.init(a, f.snapshots(), rules, 1 << 20);
++    defer s.deinit();
++    const doc = try tokens(arena, 31491, 3);
++    const one = try pass(&s, &f, arena, doc[0..31441], .{ .len = 31441, .history_len = 31440, .first_text = 12, .back = 1 }, 12);
++    try std.testing.expectEqualSlices(u32, &.{ 11, 4096, 4096, 4096, 4096, 4096, 4096, 4085, 2768, 1 }, one.widths);
++    // the same document, a question 50 tokens longer that parts 100 tokens before the first one's end
++    const other = try arena.dupe(u32, doc);
++    for (other[31340..]) |*t| t.* += 1;
++    const two = try pass(&s, &f, arena, other, .{ .len = 31491, .history_len = 31490, .first_text = 12, .back = 1 }, 12);
++    try std.testing.expectEqual(@as(u32, 28672), two.from);
++    try std.testing.expectEqualSlices(u32, &.{ 2818, 1 }, two.widths);
++    var g: Fake = .{ .gpa = a };
++    var empty = pc.Store.init(a, g.snapshots(), rules, 1 << 20);
++    defer empty.deinit();
++    try std.testing.expectEqual((try pass(&empty, &g, arena, other, .{ .len = 31491, .history_len = 31490, .first_text = 12, .back = 1 }, 12)).sum, two.sum);
++}
+diff --git a/zig/src/core/prompt_cuts.zig b/zig/src/core/prompt_cuts.zig
+index ada40c75f..144693ff8 100644
+--- a/zig/src/core/prompt_cuts.zig
++++ b/zig/src/core/prompt_cuts.zig
+@@ -1,6 +1,12 @@
+ //! Where a prompt pass cuts its chunks, for the prompt cache's resumes and marks.
+ const modes = @import("cache_modes.zig");
+ 
++/// The producer plan before a snapshot. The cut itself is checked by Store.usable.
++pub fn before(starts: []const u32, at: u32) []const u32 {
++    for (starts, 0..) |pos, i| if (pos >= at) return starts[0..i];
++    return starts;
++}
++
+ /// The chunk start at or before `at` (0 when none).
+ pub fn floorStart(starts: []const u32, at: u32) u32 {
+     var best: u32 = 0;
+diff --git a/zig/src/core/prompt_rules.zig b/zig/src/core/prompt_rules.zig
+index e999872a4..b7859dfb1 100644
+--- a/zig/src/core/prompt_rules.zig
++++ b/zig/src/core/prompt_rules.zig
+@@ -4,6 +4,8 @@ pub const Rules = struct {
+     lookahead: u32 = 0,
+     /// Prompt kernels that change arithmetic with a chunk's rows: resume and keep only at the request's chunk starts.
+     planned: bool = false,
++    /// A snapshot can resume only when the request also has the same earlier chunk boundaries.
++    match_chunk_starts: bool = false,
+     /// A planned family's own zero-anchored chunk rows, its starts when a request names none (0: none).
+     grid: u32 = 0,
+     /// A mark other than the history's is kept only this far from every other mark and the resume point.
+diff --git a/zig/src/core/prompt_stable.zig b/zig/src/core/prompt_stable.zig
+new file mode 100644
+index 000000000..2b7595af1
+--- /dev/null
++++ b/zig/src/core/prompt_stable.zig
+@@ -0,0 +1,164 @@
++//! A prompt's cuts from the request alone: where its passes end, whatever the prompt cache holds or has room for.
++//! A family whose kernels change arithmetic with a pass's rows (TF_INKLING2_STABLE_PREFILL) gives a reply the bits
++//! of its pass sequence, so the sequence must not depend on which marks the store planned or trimmed. Two requests
++//! that agree through a boundary cut every row before it alike, and a pass resumed at a kept cut then goes on with
++//! the sequence the pass from 0 takes.
++const std = @import("std");
++const interior = @import("prompt_interior.zig");
++const Allocator = std.mem.Allocator;
++
++/// The family's pass arithmetic, fixed at load.
++pub const Spec = struct {
++    /// Rows a full pass takes.
++    step: u32,
++    /// The family's tail merge: a full pass that would leave 1 to `tiled` - 1 rows takes `half` (0: no merge).
++    half: u32 = 0,
++    tiled: u32 = 0,
++    /// Rules.lookahead: a state at a cut is keyed with the token there.
++    lookahead: u32 = 1,
++    /// A boundary that opens no assistant block is a cut only this far past the boundary before it (Rules.min_gap).
++    near: u32 = 256,
++    /// prompt_interior.zig's state: a stretch of `long` tokens is also cut `question` and the lookahead before its
++    /// end, down to a multiple of `inner` (the server's own chunk rows; 0: no such cut).
++    inner: u32 = 0,
++    long: u32 = interior.MIN_MESSAGE_TOKENS,
++    question: u32 = interior.QUESTION_TOKENS,
++};
++
++/// What the request fixes. Every position is a cut: the state there has read the tokens before it.
++pub const Facts = struct {
++    len: u32,
++    /// Request.history_len, where the reply's state is kept (0: none).
++    end: u32 = 0,
++    /// Before the first user message's text: what conversations with the same system block share (0: none).
++    first: u32 = 0,
++    /// Before each assistant block, where an earlier turn's history ended: always cuts.
++    strong: []const u32 = &.{},
++    /// Before each other message: cuts when `near` or more past the boundary before.
++    weak: []const u32 = &.{},
++};
++
++const Boundary = struct {
++    at: u32,
++    strong: bool,
++
++    fn before(_: void, x: Boundary, y: Boundary) bool {
++        return x.at < y.at or (x.at == y.at and x.strong and !y.strong);
++    }
++};
++
++/// The cuts of `f`'s prompt, ascending, each below `f.len`: its boundaries, and between two of them the passes the
++/// family takes for a prompt that ends at the later one. A boundary and every cut before it depend only on the
++/// tokens through it, so the next turn, an edit after it and a longer prompt all repeat them.
++pub fn plan(a: Allocator, p: Spec, f: Facts) Allocator.Error![]const u32 {
++    var out: std.ArrayList(u32) = .empty;
++    errdefer out.deinit(a);
++    if (p.step == 0 or f.len == 0) return out.toOwnedSlice(a);
++    var bounds: std.ArrayList(Boundary) = .empty;
++    defer bounds.deinit(a);
++    if (f.first > 0) try bounds.append(a, .{ .at = f.first, .strong = true });
++    for (f.strong) |x| try bounds.append(a, .{ .at = x, .strong = true });
++    // a boundary before the first user's text cuts a system block conversations share whole: `first` alone does
++    for (f.weak) |x| if (x > f.first) try bounds.append(a, .{ .at = x, .strong = false });
++    std.mem.sort(Boundary, bounds.items, {}, Boundary.before);
++    const stop = if (f.end > 0 and f.end < f.len) f.end else f.len;
++    const rest = f.len - stop; // the rows a prompt ending at a boundary has past it: this request's, for every turn
++    var from: u32 = 0;
++    for (bounds.items) |b| {
++        if (b.at <= from or b.at >= stop) continue;
++        if (!b.strong and b.at - from < p.near) continue;
++        try stretch(a, &out, p, from, b.at, b.at + rest);
++        from = b.at;
++    }
++    if (stop < f.len) {
++        try stretch(a, &out, p, from, stop, f.len);
++        from = stop;
++    }
++    while (f.len - from > p.step) { // past the last boundary: full passes, the last one merged as the family does
++        from += merged(p, from, p.step, f.len);
++        try out.append(a, from);
++    }
++    return out.toOwnedSlice(a);
++}
++
++/// The cuts after `from` through `to`, as the family passes a prompt of `len` rows whose marks are `to` and the
++/// stretch's interior state.
++fn stretch(a: Allocator, out: *std.ArrayList(u32), p: Spec, from: u32, to: u32, len: u32) Allocator.Error!void {
++    const inside = inner(p, from, to);
++    var at = from;
++    while (at < to) {
++        const mark = if (inside > at) inside else to;
++        const n = @min(p.step, mark - at);
++        at += if (at + n == mark) n else merged(p, at, n, len);
++        try out.append(a, at);
++    }
++}
++
++/// The family's tail merge (Inkling 2's `tailAt`): a full pass of `n` rows at `at` that ends at no mark and would
++/// leave under `tiled` rows of `len` takes `half`, so the pass after it stays on the tiled kernels.
++fn merged(p: Spec, at: u32, n: u32, len: u32) u32 {
++    if (p.half == 0 or n != p.step or p.step != 2 * p.half or len <= at + n) return n;
++    return if (len - at - n < p.tiled) p.half else n;
++}
++
++/// prompt_interior.zig's cut for the stretch from `from` to `to`: the last multiple of `p.inner` that leaves a
++/// question's tokens and the lookahead before `to` (0: the stretch is short, or the cut would not lie inside it).
++fn inner(p: Spec, from: u32, to: u32) u32 {
++    const user = from + p.lookahead;
++    if (p.inner == 0 or to <= user or to - user < p.long) return 0;
++    const limit = to -| p.question -| p.lookahead;
++    const at = limit - limit % p.inner;
++    return if (at > user and at < to) at else 0;
++}
++
++/// The rows the pass at `at` takes: to the next cut, a full pass past the last one (the prompt's end clips it).
++/// A request that names no cut passes on the family's zero-anchored grid.
++pub fn rows(step: usize, at: usize, cuts: []const u32) usize {
++    if (cuts.len == 0) return step - at % step;
++    var best = step;
++    for (cuts) |c| {
++        if (c > at and c - at < best) best = c - at;
++    }
++    return best;
++}
++
++/// The pass widths of a `len`-row prompt from `from` under `cuts`, for tests and logs.
++pub fn widths(a: Allocator, step: usize, from: usize, len: usize, cuts: []const u32) Allocator.Error![]const u32 {
++    var out: std.ArrayList(u32) = .empty;
++    errdefer out.deinit(a);
++    var at = from;
++    while (at < len) {
++        const n = @min(rows(step, at, cuts), len - at);
++        try out.append(a, @intCast(n));
++        at += n;
++    }
++    return out.toOwnedSlice(a);
++}
++
++/// What the server reads off a rendered request, in token indexes of the prompt the engine takes.
++pub const Rendered = struct {
++    len: u32,
++    history_len: u32 = 0,
++    /// Where the first user message's text starts (0: unknown, or no user message).
++    first_text: u32 = 0,
++    /// Where each assistant block starts: the template's assistant header, found in the tokens.
++    assistants: []const u32 = &.{},
++    /// Request.message_starts: where each message starts, where the template and tokenizer prove it.
++    messages: []const u32 = &.{},
++    /// A message's start less this is where the turn before it kept its reply's state: 1 for a template with no
++    /// generation suffix (its history is the prompt less one token), else 0.
++    back: u32 = 0,
++    /// No assistant header is known: every message start is a boundary, however near the one before.
++    every: bool = false,
++};
++
++/// `plan` for a rendered request. Both lists are ascending.
++pub fn of(a: Allocator, p: Spec, r: Rendered) Allocator.Error![]const u32 {
++    const strong = try a.alloc(u32, r.assistants.len + if (r.every) r.messages.len else 0);
++    defer a.free(strong);
++    const weak = try a.alloc(u32, if (r.every) 0 else r.messages.len);
++    defer a.free(weak);
++    for (r.assistants, strong[0..r.assistants.len]) |x, *out| out.* = x -| r.back;
++    for (r.messages, if (r.every) strong[r.assistants.len..] else weak) |x, *out| out.* = x -| r.back;
++    return plan(a, p, .{ .len = r.len, .end = r.history_len, .first = r.first_text -| p.lookahead, .strong = strong, .weak = weak });
++}
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 3b0b20492..df73bc611 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -53,6 +53,19 @@ pub const window = 1024;
+ pub const local_ring = std.mem.alignForward(usize, window + block, 128);
+ /// Committed rows one absorb pass takes (a prompt chunk's).
+ pub const absorb_rows = engine.prompt_rows;
++/// Rows one absorb launch takes. An absorb's context projections must not depend on how the target's
++/// prompt passes were cut (a resume starts mid-prompt): the e4m3 GEMMs take different tiles at
++/// different row counts and their bits differ, so absorb launches are anchored at absolute multiples of
++/// this size -- the same rows take the same launches however the passes were cut, so a row's context KV
++/// is a function of the rows and positions alone, not of the cuts. 32 rows is mm8's widest tile and a
++/// full batch of hold blocks. Slices below this size (a decode round's kept rows, a short prompt's
++/// absorbs) necessarily keep taking the launches their row counts give them. This removes the
++/// absorb-shape coupling by construction, but it is not by itself the drafted-resume fix: for the
++/// splitcheck cell that motivated it (resume at 11 of a 44-token prompt) the launches were already
++/// identical in the cold and resumed arms, so the divergence there lies elsewhere -- in the taps a
++/// differently-cut target pass produces, or in verify widths priced from measurements that move
++/// between requests (TF_INKLING2_DSPARK_AUDIT separates those legs on the Sparks).
++pub const absorb_slice = 32;
+ const chunk = 1024;
+ const row_bytes = taps.len * hidden * 2;
+ /// Streams one hold pass batches: 32 rows, mtp.cu's tf_ink2s_mm8_m2 at most.
+@@ -267,6 +280,9 @@ const Slot = struct {
+     newest: u64,
+     walk: u64, // int32 [block]: the pending token, then the drafts
+     used: bool = false,
++    // With stable prefill, the drafter slot is the target slot on each participating rank.
++    cache_active: bool = false,
++    committed: ?usize = null,
+ };
+ 
+ const LaneState = struct {
+@@ -312,7 +328,7 @@ pub const Drafter = struct {
+     context: usize,
+     vocab: usize, // the head's rows (padded vocabulary)
+     valid: usize, // its real tokens
+-    eng: *const engine.Engine,
++    eng: *engine.Engine,
+     split: ?Split = null, // TF_INKLING2_DSPARK_TP2
+     part: Part = undefined, // this rank's heads, key heads and intermediate rows
+     vlo: usize = 0, // the draft logits' rows: global ids [vlo, vlo + nv), the first nvalid real
+@@ -382,6 +398,7 @@ pub const Drafter = struct {
+     page_table_dirty: bool = false,
+     lanes: std.AutoHashMapUnmanaged(*Stream, LaneState) = .empty,
+     debug: bool = false, // TF_INKLING2_DSPARK_DEBUG: each block's drafts and scales in the log
++    audit: bool = false, // TF_INKLING2_DSPARK_AUDIT: each absorb's shape and tap hashes, each hold's drafts (resume bit checks)
+     chances_on: bool = false, // TF_INKLING2_DSPARK_CHANCES: each draft's probability (logged with TF_INKLING2_VERIFY_TRACE)
+     grant: bool = false, // TF_INKLING2_DSPARK_GRANT: the depth rule prices verify rows by them (needs chances_on)
+     calib: bool = false, // TF_INKLING2_DSPARK_CALIB: a draft's chance from its p through calib_table, not p itself
+@@ -529,6 +546,7 @@ pub const Drafter = struct {
+         errdefer x.deinit();
+         if (split) |sp| if (!try agree(sp, e, true)) return error.DSparkPeerFailed;
+         try x.timeBlock(io);
++        if (e.stable_prefill) e.cache_drafter = x;
+         return x;
+     }
+ 
+@@ -566,6 +584,7 @@ pub const Drafter = struct {
+             x.max_pages = std.math.divCeil(usize, globalRing(x.context), chunk) catch unreachable;
+         }
+         x.debug = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_DEBUG", false);
++        x.audit = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_AUDIT", false);
+         x.chances_on = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_CHANCES", true);
+         x.grant = x.chances_on and try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_GRANT", true);
+         x.calib = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_CALIB", false);
+@@ -596,6 +615,7 @@ pub const Drafter = struct {
+             x.vlo = v.lo;
+             x.nv = v.len();
+             if (sp.rank != 0) x.debug = false; // rank 0 logs
++            if (sp.rank != 0) x.audit = false;
+         } else {
+             x.part = try Part.of(0, 1);
+             x.nv = x.vocab;
+@@ -826,6 +846,7 @@ pub const Drafter = struct {
+     }
+ 
+     pub fn deinit(x: *Drafter) void {
++        if (x.eng.cache_drafter == x) x.eng.cache_drafter = null;
+         x.enc_graphs.deinit();
+         x.walk_graphs.deinit();
+         x.lanes.deinit(x.gpa);
+@@ -933,11 +954,85 @@ pub const Drafter = struct {
+         }
+     }
+ 
++    pub fn checkpointBytes(x: *const Drafter, at: usize) usize {
++        const row = x.part.kv.len() * head_dim * 2;
++        const positions: usize = @min(at, window);
++        return (n_layers - 1) * 2 * positions * row + hidden * 2;
++    }
++
++    pub fn keptBytes(x: *const Drafter, slot: usize, at: usize) usize {
++        if (slot >= x.slots.items.len or x.slots.items[slot].committed != at) return 0;
++        return x.checkpointBytes(at);
++    }
++
++    /// Global KV stays in the target slot's drafter cache. Copy the local window in ring order and the newest
++    /// fused row, which the first proposal uses even if only the prompt's final anchor remains after restore.
++    pub fn copyKept(x: *Drafter, slot: usize, at: usize, ptr: u64, save: bool) !void {
++        const sl = &x.slots.items[slot];
++        const row = x.part.kv.len() * head_dim * 2;
++        const count: usize = @min(at, window);
++        const first = (at - count) % local_ring;
++        const head = @min(count, local_ring - first);
++        var dst = ptr;
++        for (0..n_layers) |i| {
++            if (i == global_layer) continue;
++            for ([_]u64{ sl.k[i], sl.v[i] }) |base| {
++                try x.copyContextBytes(base + first * row, dst, head * row, save);
++                dst += head * row;
++                const rest = count - head;
++                if (rest != 0) try x.copyContextBytes(base, dst, rest * row, save);
++                dst += rest * row;
++            }
++        }
++        try x.copyContextBytes(sl.newest, dst, hidden * 2, save);
++    }
++
++    fn copyContextBytes(x: *Drafter, slot_ptr: u64, keep_ptr: u64, bytes: usize, save: bool) !void {
++        const dst = if (save) keep_ptr else slot_ptr;
++        const src = if (save) slot_ptr else keep_ptr;
++        try x.d.check(x.d.api.cuMemcpyDtoDAsync_v2(dst, src, bytes, x.s.handle), "cuMemcpyDtoDAsync (DSpark checkpoint)");
++    }
++
++    pub fn startContext(x: *Drafter, slot: usize, at: usize, saved: ?u64) !void {
++        try x.haveSlot(@intCast(slot), .absorb);
++        const sl = &x.slots.items[slot];
++        sl.cache_active = true;
++        sl.committed = null;
++        if (saved) |ptr| {
++            try x.copyKept(slot, at, ptr, false);
++            sl.committed = at;
++        } else if (at == 0) {
++            x.freeSlotPages(slot);
++            try x.d.check(x.d.api.cuMemsetD8Async(sl.newest, 0, hidden * 2, x.s.handle), "cuMemsetD8Async (DSpark context)");
++            sl.committed = 0;
++        }
++    }
++
++    pub fn releaseContext(x: *Drafter, slot: usize) void {
++        if (slot >= x.slots.items.len) return;
++        const sl = &x.slots.items[slot];
++        sl.cache_active = false;
++        sl.committed = null;
++        const at = x.eng.states.draftDepth(slot);
++        x.trimSlotPages(slot, (at + chunk - 1) / chunk);
++    }
++
+     fn ensurePagesRange(x: *Drafter, slot: usize, from_tok: usize, end_tok: usize) !void {
+         if (x.pool_pages == 0 or end_tok <= from_tok) return;
+         const p0 = from_tok / chunk;
+         const p1 = @min(x.max_pages, std.math.divCeil(usize, end_tok, chunk) catch unreachable);
+         const row = x.page_table_host[slot * x.max_pages ..][0..x.max_pages];
++        var missing: usize = 0;
++        for (row[p0..p1]) |page| missing += @intFromBool(page < 0);
++        if (missing > x.free_pages and x.eng.cache_drafter != null) {
++            for (x.slots.items, 0..) |other, i| {
++                if (i == slot or other.cache_active) continue;
++                x.eng.states.forgetDrafts(i);
++                x.freeSlotPages(i);
++                if (missing <= x.free_pages) break;
++            }
++        }
++        if (missing > x.free_pages) return error.ContextFull;
+         for (p0..p1) |lp| {
+             if (row[lp] >= 0) continue;
+             var found: ?usize = null;
+@@ -956,9 +1051,13 @@ pub const Drafter = struct {
+     }
+ 
+     fn freeSlotPages(x: *Drafter, slot: usize) void {
++        x.trimSlotPages(slot, 0);
++    }
++
++    fn trimSlotPages(x: *Drafter, slot: usize, pages: usize) void {
+         if (x.pool_pages == 0 or slot >= x.pt_slots) return;
+         const row = x.page_table_host[slot * x.max_pages ..][0..x.max_pages];
+-        for (row) |*p| {
++        for (row[@min(pages, row.len)..]) |*p| {
+             if (p.* >= 0) {
+                 x.page_free[@intCast(p.*)] = true;
+                 x.free_pages += 1;
+@@ -983,8 +1082,8 @@ pub const Drafter = struct {
+     }
+ 
+     pub fn drafter(x: *Drafter) dr.Drafter {
+-        if (x.grant) return .{ .kind = "DSpark", .ptr = x, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn, .chances = chancesFn } };
+-        return .{ .kind = "DSpark", .ptr = x, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn } };
++        if (x.grant) return .{ .kind = "DSpark", .open_after_target = x.eng.cache_drafter != null, .ptr = x, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn, .chances = chancesFn } };
++        return .{ .kind = "DSpark", .open_after_target = x.eng.cache_drafter != null, .ptr = x, .vtable = &.{ .taps = tapsFn, .facts = factsFn, .open = openFn, .absorb = absorbFn, .hold = holdFn, .held = heldFn, .release = releaseFn } };
+     }
+ 
+     fn self(ptr: *anyopaque) *Drafter {
+@@ -1048,20 +1147,25 @@ pub const Drafter = struct {
+     fn openFn(ptr: *anyopaque, s: *Stream) anyerror!void {
+         const x = self(ptr);
+         if (x.lanes.contains(s)) return error.DraftStreamOpen;
+-        const slot = for (x.slots.items, 0..) |sl, i| {
++        const stable = x.eng.cache_drafter != null;
++        const slot = if (stable) x.eng.slot else for (x.slots.items, 0..) |sl, i| {
+             if (!sl.used) break i;
+         } else blk: {
+             try x.reserve(@intCast(x.slots.items.len + 1)); // past the host's count: one more, if it fits
+             break :blk x.slots.items.len - 1;
+         };
+-        try x.lanes.put(x.gpa, s, .{ .slot = slot });
+-        x.slots.items[slot].used = true;
++        try x.haveSlot(@intCast(slot), .absorb);
++        const sl = &x.slots.items[slot];
++        if (stable and (!sl.cache_active or sl.committed != s.cached)) return error.DraftContextGap;
++        try x.lanes.put(x.gpa, s, .{ .slot = slot, .end = if (stable) s.cached else 0 });
++        sl.used = true;
+     }
+ 
+     fn releaseFn(ptr: *anyopaque, s: *Stream) void {
+         const x = self(ptr);
+         if (x.lanes.fetchRemove(s)) |e| {
+             x.slots.items[e.value.slot].used = false;
++            if (x.eng.cache_drafter != null) return; // the target releases this context on all ranks
+             x.freeSlotPages(e.value.slot);
+             x.tell(.release, e.value.slot, &.{}) catch {};
+         }
+@@ -1193,18 +1297,29 @@ pub const Drafter = struct {
+         }
+     }
+ 
+-    /// Committed rows [start, start + rows) at `features` into the slot's caches, absorb_rows a pass.
++    /// Committed rows [start, start + rows) at `features` into the slot's caches, in absorb_slice launches
++    /// anchored at absolute positions (absorb_rows at most: the scratch is sized for it), so the same rows
++    /// absorbed after any prompt-pass cut take the same launches and the same bits.
+     fn absorbAll(x: *Drafter, sl: *const Slot, slot_idx: usize, features: u64, start: u64, rows: usize, global_only: bool) !void {
+         if (x.pool_pages > 0) {
+             try x.ensurePagesRange(slot_idx, @intCast(start), @intCast(start + rows));
+             try x.syncPageTable();
+         }
++        if (x.audit) try x.logAbsorb(features, start, rows, slot_idx);
+         var done: usize = 0;
+         while (done < rows) {
+-            const n = @min(absorb_rows, rows - done);
+-            try x.absorbRows(sl, slot_idx, features + done * row_bytes, start + done, n, global_only);
++            const pos = start + done;
++            const n = @min(absorbSliceRows(pos), rows - done);
++            try x.absorbRows(sl, slot_idx, features + done * row_bytes, pos, n, global_only);
+             done += n;
+         }
++        if (x.eng.cache_drafter != null) {
++            const committed = &x.slots.items[slot_idx].committed;
++            if (committed.*) |end| {
++                if (start > end) return error.DraftContextGap;
++                committed.* = @intCast(start + rows);
++            }
++        }
+     }
+ 
+     /// Where a features pointer sits in the engine's tapped rows: (0, row) of the slots' held rows, (1, row) of the
+@@ -1301,10 +1416,13 @@ pub const Drafter = struct {
+             if (item.rows != null) return error.TreesNotBuilt;
+             if (f.rows == 0) continue;
+             if (item.start + f.rows > x.context) return error.DraftContextGap;
+-            if (item.start > l.end or l.end == 0) l.from = item.start; // a gap (a resumed prompt): attend from here
++            if (item.start > l.end or l.end == 0) {
++                if (x.eng.cache_drafter != null and item.start > l.end) return error.DraftContextGap;
++                l.from = item.start;
++            }
+             const sl = &x.slots.items[l.slot];
+             const plen = item.stream.prompt().len;
+-            const global_only = item.prompt and plen > 1025 and item.start + f.rows <= plen - 1 - 1024;
++            const global_only = x.eng.cache_drafter == null and item.prompt and plen > 1025 and item.start + f.rows <= plen - 1 - 1024;
+             if (x.split != null) {
+                 if (nw + item_words > words.len) {
+                     try x.tell(.absorb, 0, words[0..nw]);
+@@ -1317,6 +1435,7 @@ pub const Drafter = struct {
+             }
+             try x.absorbAll(sl, l.slot, f.buffer + f.offset, item.start, f.rows, global_only);
+             if (x.debug) try x.logFeatures(f.buffer + f.offset + (f.rows - 1) * row_bytes, item.start + f.rows - 1, item.follow);
++            if (x.audit) std.log.info("dspark audit absorb slot={d} start={d} rows={d} slices={d} committed={d}", .{ l.slot, item.start, f.rows, absorbSlices(item.start, f.rows), x.slots.items[l.slot].committed orelse std.math.maxInt(usize) });
+             if (x.chances_on and @import("lanes.zig").trace()) std.log.info("dspark absorb slot={d} rows={d}", .{ l.slot, f.rows });
+             l.end = item.start + f.rows; // rows past a rewound end are rewritten in place
+             l.held = 0;
+@@ -1903,6 +2022,30 @@ pub const Drafter = struct {
+         return logBlockImpl(x, sl, anchor, n);
+     }
+ 
++    fn logAbsorb(x: *Drafter, features: u64, start: u64, rows: usize, slot_idx: usize) !void {
++        try x.s.synchronize();
++        const per = taps.len * hidden;
++        var first: u64 = 0;
++        var last: u64 = 0;
++        if (rows > 0) {
++            // only the first and last tap rows: a whole item's download would dwarf the pass it audits
++            const host = try x.gpa.alloc(u16, 2 * per);
++            defer x.gpa.free(host);
++            try cuda.memory.download(x.d, features, std.mem.sliceAsBytes(host[0..per]));
++            try cuda.memory.download(x.d, features + (rows - 1) * row_bytes, std.mem.sliceAsBytes(host[per..]));
++            first = rowHash(host[0..per]);
++            last = rowHash(host[per..]);
++        }
++        std.log.info("dspark audit taps slot={d} start={d} rows={d} first={x:0>16} last={x:0>16}", .{ slot_idx, start, rows, first, last });
++    }
++
++    fn logAuditBlock(x: *Drafter, sl: *const Slot, anchor: u64, n: usize) !void {
++        try x.s.synchronize();
++        var steps: [block]i32 = undefined;
++        try cuda.memory.download(x.d, sl.walk, std.mem.sliceAsBytes(&steps));
++        std.log.info("dspark audit block anchor={d} n={d} walk={any}", .{ anchor, n, steps[0 .. n + 1] });
++    }
++
+     fn holdFn(ptr: *anyopaque, items: []const dr.Hold) anyerror!void {
+         const x = self(ptr);
+         var batch: [max_batch]BatchItem = undefined;
+@@ -1972,6 +2115,7 @@ pub const Drafter = struct {
+             for (batch[0..nb]) |b| {
+                 b.l.held = @intCast(b.n);
+                 if (x.debug) try x.logBlock(b.sl, b.anchor, b.n);
++                if (x.audit) try x.logAuditBlock(b.sl, b.anchor, b.n);
+             }
+             at += nb;
+         }
+@@ -2000,6 +2144,29 @@ fn logFeaturesImpl(x: *Drafter, row: u64, pos: u64, follow: []const u32) !void {
+     std.log.info("dspark: absorbed through {d} (next {d}): tap rms {any}", .{ pos, if (follow.len > 0) follow[follow.len - 1] else 0, r });
+ }
+ 
++/// Rows from absolute position `pos` to the next absorb_slice boundary (a full slice when aligned).
++fn absorbSliceRows(pos: u64) usize {
++    const rem: usize = @intCast(pos % absorb_slice);
++    return if (rem == 0) absorb_slice else absorb_slice - rem;
++}
++
++/// How many absorb slices [start, start + rows) takes (the last may be short).
++fn absorbSlices(start: u64, rows: usize) usize {
++    if (rows == 0) return 0;
++    const last = start + @as(u64, @intCast(rows)) - 1;
++    return @intCast(last / absorb_slice - start / absorb_slice + 1);
++}
++
++/// FNV-1a over a tap row's bf16 words (the audit's per-row fingerprint).
++fn rowHash(row: []const u16) u64 {
++    var h: u64 = 0xcbf29ce484222325;
++    for (row) |w| {
++        h ^= w;
++        h *%= 0x100000001b3;
++    }
++    return h;
++}
++
+ fn logBlockImpl(x: *Drafter, sl: *const Slot, anchor: u64, n: usize) !void {
+     try x.s.synchronize();
+     var steps: [block]i32 = undefined;
+@@ -2118,3 +2285,107 @@ test "split: each rank's best (value, global id), joined, is the whole vocabular
+         try std.testing.expectEqual(whole, if (ji == 0x7fffffff) 0 else ji); // pick_join
+     }
+ }
++
++test "dspark: checkpoint restores wrapped local rows and newest fusion without copying global KV" {
++    const gpa = std.testing.allocator;
++    const Fake = struct {
++        fn copy(dst: u64, src: u64, bytes: usize, _: cuda.abi.Stream) callconv(.c) c_int {
++            const out: [*]u8 = @ptrFromInt(dst);
++            const in: [*]const u8 = @ptrFromInt(src);
++            @memcpy(out[0..bytes], in[0..bytes]);
++            return 0;
++        }
++    };
++    var driver: cuda.Driver = .{ .lib = undefined, .api = undefined };
++    driver.api.cuMemcpyDtoDAsync_v2 = Fake.copy;
++    const row_bytes_test = head_dim * 2;
++    const plane = local_ring * row_bytes_test;
++    const at = local_ring + 73;
++    const rings = try gpa.alloc(u8, 2 * n_layers * plane);
++    defer gpa.free(rings);
++    for (rings, 0..) |*byte, i| byte.* = @intCast((i / row_bytes_test) % 251);
++    var newest: [hidden * 2]u8 = @splat(201);
++    var sl: [1]Slot = .{.{
++        .k = undefined,
++        .v = undefined,
++        .rings = @splat(local_ring),
++        .newest = @intFromPtr(&newest),
++        .walk = 0,
++        .committed = at,
++    }};
++    for (0..n_layers) |layer| {
++        sl[0].k[layer] = @intFromPtr(rings.ptr + 2 * layer * plane);
++        sl[0].v[layer] = sl[0].k[layer] + plane;
++    }
++    var d: Drafter = undefined;
++    d.d = &driver;
++    d.s = .{ .d = &driver, .handle = null };
++    d.part.kv = .{ .lo = 0, .hi = 1 };
++    d.slots = .empty;
++    d.slots.items = &sl;
++    const saved = try gpa.alloc(u8, d.keptBytes(0, at));
++    defer gpa.free(saved);
++    try std.testing.expectEqual(@as(usize, 8 * window * row_bytes_test + hidden * 2), saved.len);
++    try std.testing.expectEqual(@as(usize, 0), d.keptBytes(0, at + 1));
++    try d.copyKept(0, at, @intFromPtr(saved.ptr), true);
++    @memset(rings, 255);
++    @memset(&newest, 0);
++    try d.copyKept(0, at, @intFromPtr(saved.ptr), false);
++    for (rings, 0..) |byte, i| {
++        const pos = i / row_bytes_test % local_ring;
++        const layer = i / (2 * plane);
++        const untouched = layer == global_layer or (pos >= 73 and pos < local_ring + 73 - window);
++        try std.testing.expectEqual(@as(u8, if (untouched) 255 else @intCast((i / row_bytes_test) % 251)), byte);
++    }
++    try std.testing.expectEqualSlices(u8, &(@as([hidden * 2]u8, @splat(201))), &newest);
++}
++
++test "dspark: absorb slices anchor at absolute positions, whatever the pass cut" {
++    try std.testing.expectEqual(@as(usize, 32), absorb_slice);
++    try std.testing.expectEqual(@as(usize, 32), absorbSliceRows(0));
++    try std.testing.expectEqual(@as(usize, 21), absorbSliceRows(11));
++    try std.testing.expectEqual(@as(usize, 24), absorbSliceRows(1000));
++    // the splitcheck shapes: cold absorbs [0,11) then [11,43) and row 43 alone; a resume at 11 restores
++    // [0,11) and absorbs [11,43) and row 43 alone. With absolute anchoring [11,43) falls into [11,32)+
++    // [32,43), in both arms alike -- absorb shape is the same on both sides of a cut from 32 on, which is
++    // the point; below one slice the row count is the pass's own and no anchoring can unify it
++    try std.testing.expectEqual(@as(usize, 1), absorbSlices(0, 11));
++    try std.testing.expectEqual(@as(usize, 2), absorbSlices(11, 32)); // [11,32) then [32,43)
++    try std.testing.expectEqual(@as(usize, 1), absorbSlices(43, 1));
++    try std.testing.expectEqual(@as(usize, 0), absorbSlices(11, 0));
++    try std.testing.expectEqual(@as(usize, 2), absorbSlices(11, 33));
++    try std.testing.expectEqual(@as(usize, 64), absorbSlices(0, absorb_rows));
++    // every slice ends at an absolute multiple of absorb_slice or at the pass end, slices cover the pass
++    // exactly, and from the first boundary past any cut the slices are the same however the pass was cut
++    for ([_]struct { start: u64, rows: usize }{ .{ .start = 0, .rows = 11 }, .{ .start = 11, .rows = 32 }, .{ .start = 11, .rows = 43 }, .{ .start = 4096, .rows = 2048 }, .{ .start = 6745, .rows = 28 }, .{ .start = 1000, .rows = 1048 } }) |c| {
++        var done: usize = 0;
++        var seen: usize = 0;
++        while (done < c.rows) {
++            const pos = c.start + done;
++            const n = @min(absorbSliceRows(pos), c.rows - done);
++            try std.testing.expect(n >= 1 and n <= absorb_slice);
++            try std.testing.expect(pos + n == c.start + c.rows or (pos + n) % absorb_slice == 0);
++            done += n;
++            seen += 1;
++        }
++        try std.testing.expectEqual(absorbSlices(c.start, c.rows), seen);
++    }
++    var a: u64 = 0;
++    while (a < 1024) a += absorbSliceRows(a);
++    var b: u64 = 1000;
++    while (b < 1024) b += absorbSliceRows(b);
++    while (b < 2048) : (a += absorbSliceRows(a)) {
++        try std.testing.expectEqual(b, a);
++        b += absorbSliceRows(b);
++    }
++}
++
++test "dspark: audit row hash is position-sensitive and stable" {
++    const a = [_]u16{ 1, 2, 3, 4 };
++    const b = [_]u16{ 1, 2, 3, 5 };
++    const c = [_]u16{ 4, 3, 2, 1 };
++    try std.testing.expectEqual(rowHash(&a), rowHash(&a));
++    try std.testing.expect(rowHash(&a) != rowHash(&b));
++    try std.testing.expect(rowHash(&a) != rowHash(&c));
++    try std.testing.expect(rowHash(&.{}) != 0);
++}
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 528cd5364..6234b90bb 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -84,6 +84,8 @@ pub const Engine = struct {
+     graphs: cuda.graph_cache.Cache(Key),
+     gengine: cuda.graph_cache.CudaEngine,
+     states: kept.Store,
++    // Set on rank 0 and on the drafter follower. DSpark owns this pointer.
++    cache_drafter: ?*@import("dspark.zig").Drafter = null,
+     // shard bytes, config and stream shape (native.readyDigest); ranks compare it
+     checkpoint_digest: [32]u8 = @splat(0),
+     vision: ?pictures.Limits = null, // images on (--vision): every rank's rows a slot, rank 0's tower
+@@ -114,6 +116,7 @@ pub const Engine = struct {
+     chunk_rows: usize = 0,
+     chunk_gen: u64 = 0,
+     pass_rows: usize = prompt_rows, // the most rows one prompt pass takes (prompt_rows or wide_rows)
++    stable_prefill: bool = false, // TF_INKLING2_STABLE_PREFILL: passes end at the request's own cuts (plannedRows)
+     tail_merge: bool = false, // TF_INKLING2_TAIL_MERGE: no last pass under the tiled expert kernels' rows (tailAt)
+     batch_sample: bool = true, // TF_INKLING2_BATCH_SAMPLE: batch all sampled streams in verifyShared into one gather/draw/sync
+     stream_limit: usize = max_shared, // streams one shared decode forward admits (TF_INKLING2_SHARED_STREAMS)
+@@ -152,7 +155,9 @@ pub const Engine = struct {
+         const heads = e.w.share.heads.len();
+         const kv = e.w.share.kv.len();
+         e.pass_rows = try passRows(&e.w);
++        e.stable_prefill = try env.read(bool, "TF_INKLING2_STABLE_PREFILL", false);
+         e.tail_merge = try @import("sys").environment.read(bool, "TF_INKLING2_TAIL_MERGE", true);
++        if (e.stable_prefill) std.log.info("inkling2: TF_INKLING2_STABLE_PREFILL=1: a prompt's passes end at the request's own cuts (boundaries, then {d}-row passes{s}), whatever the prompt cache holds; a kept state resumes only under its own pass's cuts", .{ e.pass_rows, if (planned(e.pass_rows, e.tail_merge).half > 0) " with the tail merge" else "" });
+         if (e.tail_merge) std.log.info("inkling2: TF_INKLING2_TAIL_MERGE=1: a prompt whose last pass would take under {d} rows takes one grid step before it, so the last pass stays on the tiled expert kernels (its rows' bits change)", .{@import("experts.zig").prompt_from});
+         std.log.info("inkling2: TF_INKLING2_PROMPT_ROWS={d}: a prompt pass takes up to {d} rows (the cache's grid {d})", .{ e.pass_rows, e.pass_rows, prompt_rows });
+         // a prompt chunk keeps its last row's logits alone (last_logits), at row 0; the partials stay sized for
+@@ -437,6 +442,7 @@ pub const Engine = struct {
+         if (start >= ids.len or rows == 0 or rows > e.pass_rows) return error.BadChunk;
+         if (start == 0) try st.clearSlot(&e.c, e.d, e.slot, e.stream) else if (start != st.pos[e.slot]) return error.BadChunk;
+         e.states.overwrite(e.slot, start); // states on this slot past `start` lose their rows to this pass
++        if (start == 0) if (e.cache_drafter) |d| try d.startContext(e.slot, 0, null);
+         const end = @min(ids.len, start + rows);
+         try st.ensurePages(e.slot, end + window_rows, &e.states);
+         try st.syncPageTable(e.stream);
+@@ -752,25 +758,28 @@ pub const Engine = struct {
+         }
+     }
+ 
+-    /// Bytes a kept state takes on this rank: the slot's sliding rings and conv states (global rows stay in place).
+-    pub fn stateBytes(e: *const Engine) u64 {
+-        return kept.bytes(&e.c, &e.st.?, e.convBytes());
++    /// Bytes a state at `at` takes on this rank: the slot's sliding rings and conv states (global rows stay in place).
++    pub fn stateBytes(e: *const Engine, at: usize) u64 {
++        return kept.bytes(&e.c, &e.st.?, at, e.convBytes()) +
++            if (e.cache_drafter) |d| d.checkpointBytes(at) else 0;
+     }
+ 
+     /// The bound slot's state at its length kept under `id` (every rank keeps the same id).
+     pub fn keepAs(e: *Engine, id: u64, at: usize) !void {
+         if (at == 0 or at != e.pos()) return error.BadKeep;
+-        try e.states.save(e.d, e.stream, &e.c, &e.st.?, e.slot, id, at, e.convBytes());
++        try e.states.save(e.d, e.stream, &e.c, &e.st.?, e.slot, id, at, e.convBytes(), e.cache_drafter);
+     }
+ 
+     /// The bound slot restored to state `id` (it must be the state's slot, still holding its rows).
+     pub fn restoreState(e: *Engine, id: u64) !void {
+         try e.states.restore(e.d, e.stream, &e.c, &e.st.?, e.slot, id);
++        if (e.cache_drafter) |d| try d.startContext(e.slot, e.pos(), e.states.draftBuffer(id));
+         if (e.st.?.pool_pages > 0 and e.slot < e.st.?.slots) e.st.?.slot_active[e.slot] = true;
+     }
+ 
+     /// A stream left the rounds: mark its slot inactive and return its global pages if no kept state needs them.
+     pub fn releaseSlot(e: *Engine, slot: usize) void {
++        if (e.cache_drafter) |d| d.releaseContext(slot);
+         if (e.st) |*st| {
+             if (st.pool_pages > 0 and slot < st.slots) {
+                 st.slot_active[slot] = false;
+@@ -780,8 +789,8 @@ pub const Engine = struct {
+     }
+ 
+     pub fn dropState(e: *Engine, id: u64) void {
+-        e.stream.synchronize() catch {};
+-        e.states.drop(id);
++        if (e.states.holds(id)) e.stream.synchronize() catch {};
++        e.states.drop(id); // also remove the id of a state whose buffer is already gone
+     }
+ };
+ 
+@@ -939,3 +948,33 @@ test "engine: the stream limit sizes a shared forward's rows and the four decode
+     const saved = @as(usize, c.layers) * hist.layerBytes() + 2 * rows * vocab * 2 + rows * (vocab / 2) * 4;
+     try std.testing.expectEqual(@as(usize, 304_533_504), saved); // 290.4 MiB a rank: 180.0 history + 73.6 sampler + 36.8 logits
+ }
++
++/// TF_INKLING2_STABLE_PREFILL: what the server's request-derived cuts need of the pass arithmetic (the host makes
++/// it core's prompt_stable.Spec). The tail merge is part of the cuts: it applies when `tailAt` would.
++pub const Planned = struct { step: u32, half: u32, tiled: u32, inner: u32 };
++
++pub fn planned(pass_rows: usize, tail_merge: bool) Planned {
++    const merge = tail_merge and pass_rows == 2 * prompt_rows;
++    return .{ .step = @intCast(pass_rows), .half = if (merge) prompt_rows else 0, .tiled = if (merge) @import("experts.zig").prompt_from else 0, .inner = prompt_rows };
++}
++
++/// TF_INKLING2_STABLE_PREFILL: the rows the pass at `at` takes, from the request's cuts alone (Request.chunks, core's
++/// prompt_stable.plan): to the next cut, a full pass past the last. The store's marks do not move a pass: it keeps
++/// only at cuts. A request that names no cut passes on the zero-anchored grid.
++pub fn plannedRows(step: usize, at: usize, starts: []const u32) usize {
++    if (starts.len == 0) return step - at % step;
++    return passAt(step, at, starts);
++}
++
++test "planned prefill takes the same suffix from a kept request boundary" {
++    const starts = [_]u32{ 11, 4107, 6745, 6773 };
++    try std.testing.expectEqual(@as(usize, 11), plannedRows(4096, 0, &starts));
++    try std.testing.expectEqual(@as(usize, 4096), plannedRows(4096, 11, &starts));
++    try std.testing.expectEqual(@as(usize, 2638), plannedRows(4096, 4107, &starts));
++    try std.testing.expectEqual(@as(usize, 28), plannedRows(4096, 6745, &starts));
++    try std.testing.expectEqual(@as(usize, 4096), plannedRows(4096, 6773, &starts)); // the prompt's end clips it
++    try std.testing.expectEqual(@as(usize, 4096), plannedRows(4096, 4096, &.{}));
++    try std.testing.expectEqual(Planned{ .step = 4096, .half = 2048, .tiled = 128, .inner = 2048 }, planned(4096, true));
++    try std.testing.expectEqual(Planned{ .step = 4096, .half = 0, .tiled = 0, .inner = 2048 }, planned(4096, false));
++    try std.testing.expectEqual(Planned{ .step = 2048, .half = 0, .tiled = 0, .inner = 2048 }, planned(2048, true));
++}
+diff --git a/zig/src/families/inkling2/kept.zig b/zig/src/families/inkling2/kept.zig
+index f298178d5..95e84f1a7 100644
+--- a/zig/src/families/inkling2/kept.zig
++++ b/zig/src/families/inkling2/kept.zig
+@@ -3,27 +3,60 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const cfg = @import("shape.zig");
+ const fw = @import("forward.zig");
++const environment = @import("sys").environment;
+ 
+ /// One kept state: the slot whose global rows it needs, where it stands, its copy (null once a pass overwrote it).
+-const Snap = struct { slot: usize, at: usize, buf: ?cuda.DeviceBuffer };
++const Snap = struct { slot: usize, at: usize, buf: ?cuda.DeviceBuffer, draft_offset: ?usize = null };
+ 
+-/// Bytes a state takes on this rank: every sliding layer's K and V ring of one slot, then its conv states.
+-pub fn bytes(c: *const cfg.Config, st: *const fw.State, conv: usize) u64 {
++/// TF_INKLING2_KEEP_WINDOW: a state copies the ring positions the next pass reads back and no more.
++fn windowOnly() bool {
++    return environment.read(bool, "TF_INKLING2_KEEP_WINDOW", false) catch false;
++}
++
++/// Ring positions a state at `at` copies: the window the next pass reads (a row at `pos` reads `pos - window + 1`
++/// on, so the window behind the state's first row is all of it), or the whole ring the pass wrote.
++fn positions(c: *const cfg.Config, st: *const fw.State, at: usize) usize {
++    return if (windowOnly()) @min(at, @as(usize, c.window)) else st.ring[0];
++}
++
++/// Bytes a state at `at` takes on this rank: every sliding layer's K and V ring positions of one slot, then its conv
++/// states.
++pub fn bytes(c: *const cfg.Config, st: *const fw.State, at: usize, conv: usize) u64 {
++    const full_charge = environment.read(bool, "TF_INKLING2_KEEP_WINDOW_FULL_CHARGE", false) catch false;
++    return keptBytes(c, st, if (full_charge) st.ring[0] else positions(c, st, at), conv);
++}
++
++fn keptBytes(c: *const cfg.Config, st: *const fw.State, n: usize, conv: usize) u64 {
+     var total: u64 = conv;
+     for (0..c.layers) |i| {
+-        if (c.layer[i] == .sliding) total += 2 * (ringBytes(c, st) + scaleBytes(st));
++        if (c.layer[i] == .sliding) total += 2 * n * st.kv * (codeRow(c, st) + scaleRow(st));
+     }
+     return total;
+ }
+ 
+-fn ringBytes(c: *const cfg.Config, st: *const fw.State) usize {
+-    if (st.kv4) return st.kv * st.ring[0] * c.head_dim / 2;
+-    return st.kv * st.ring[0] * c.head_dim * @as(usize, if (st.kv8) 1 else 2);
++/// Bytes of one (key head, position) row of codes: int4's 64 code bytes, fp8's 128, bf16's 256.
++fn codeRow(c: *const cfg.Config, st: *const fw.State) usize {
++    if (st.kv4) return c.head_dim / 2;
++    return c.head_dim * @as(usize, if (st.kv8) 1 else 2);
+ }
+ 
+-fn scaleBytes(st: *const fw.State) usize {
+-    if (st.kv4) return st.kv * st.ring[0] * @import("kernels.zig").scale4_bytes;
+-    return if (st.kv8) st.kv * st.ring[0] * 4 else 0;
++/// Bytes of the same row's scales: an int4 fp16 scale a 32-dim group, fp8's one fp32 scale, bf16's none.
++fn scaleRow(st: *const fw.State) usize {
++    if (st.kv4) return @import("kernels.zig").scale4_bytes;
++    return if (st.kv8) 4 else 0;
++}
++
++/// A kept window in a layer's ring: `count` positions from slot `first` on, then `rest` from slot 0 (the window that
++/// wrapped past the ring's end).
++const Run = struct { first: usize, count: usize, rest: usize };
++
++/// Where a state at `at`'s `n` kept positions sit in a ring: the kernels read and write position `p` at slot
++/// `p % ring` (attention.cu's `kt % ring`, `pos % ring`), so the window goes back to those slots, wrapped or not.
++/// The whole ring is every slot as it lies, one run from slot 0.
++fn ringRun(ring: usize, at: usize, n: usize) Run {
++    const first = if (n >= ring) 0 else (at -| n) % ring;
++    const count = @min(n, ring - first);
++    return .{ .first = first, .count = count, .rest = n - count };
+ }
+ 
+ /// States by id (the same ids on every rank); each names the slot that holds its global rows.
+@@ -38,13 +71,17 @@ pub const Store = struct {
+     }
+ 
+     /// The slot's state at `at` copied under `id`.
+-    pub fn save(s: *Store, d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *const fw.State, slot: usize, id: u64, at: usize, conv: usize) !void {
++    pub fn save(s: *Store, d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *const fw.State, slot: usize, id: u64, at: usize, conv: usize, drafter: ?*@import("dspark.zig").Drafter) !void {
+         if (s.map.contains(id)) return error.BadKeep;
+-        var buf = try cuda.DeviceBuffer.alloc(d, bytes(c, st, conv));
++        const target_bytes = keptBytes(c, st, positions(c, st, at), conv);
++        const draft_bytes = if (drafter) |x| x.keptBytes(slot, at) else 0;
++        var buf = try cuda.DeviceBuffer.alloc(d, target_bytes + draft_bytes);
+         errdefer buf.free();
+-        try copy(d, stream, c, st, slot, buf.ptr, true);
++        try copy(d, stream, c, st, slot, buf.ptr, at, true);
++        if (draft_bytes != 0) try drafter.?.copyKept(slot, at, buf.ptr + target_bytes, true);
+         try stream.synchronize();
+-        try s.map.put(s.gpa, id, .{ .slot = slot, .at = at, .buf = buf });
++        if (windowOnly()) std.log.info("inkling2: kept state {d} at {d}: {d} bytes, {d} of {d} ring positions", .{ id, at, buf.len, positions(c, st, at), st.ring[0] });
++        try s.map.put(s.gpa, id, .{ .slot = slot, .at = at, .buf = buf, .draft_offset = if (draft_bytes != 0) @intCast(target_bytes) else null });
+     }
+ 
+     /// State `id` back into `slot` (its own, its global rows still there): rings, conv states and length.
+@@ -52,7 +89,7 @@ pub const Store = struct {
+         const x = s.map.get(id) orelse return error.SnapshotStale;
+         const buf = x.buf orelse return error.SnapshotStale;
+         if (x.slot != slot) return error.SnapshotElsewhere;
+-        try copy(d, stream, c, st, slot, buf.ptr, false);
++        try copy(d, stream, c, st, slot, buf.ptr, x.at, false);
+         st.pos[slot] = x.at;
+     }
+ 
+@@ -86,6 +123,40 @@ pub const Store = struct {
+         return .{ .slot = x.slot, .at = x.at };
+     }
+ 
++    pub fn draftBuffer(s: *const Store, id: u64) ?u64 {
++        const snap = s.map.get(id) orelse return null;
++        const buf = snap.buf orelse return null;
++        return buf.ptr + (snap.draft_offset orelse return null);
++    }
++
++    pub fn draftDepth(s: *const Store, slot: usize) usize {
++        var deepest_at: usize = 0;
++        var it = s.map.valueIterator();
++        while (it.next()) |snap| {
++            if (snap.slot == slot and snap.buf != null and snap.draft_offset != null)
++                deepest_at = @max(deepest_at, snap.at);
++        }
++        return deepest_at;
++    }
++
++    // The target checkpoint remains usable after reclaiming the drafter's global rows.
++    pub fn forgetDrafts(s: *Store, slot: usize) void {
++        var it = s.map.valueIterator();
++        while (it.next()) |snap| {
++            if (snap.slot == slot) snap.draft_offset = null;
++        }
++    }
++
++    /// The deepest valid state on `slot` past `from` (0: none): the kept rows a pass there from `from` ends.
++    pub fn deepest(s: *const Store, slot: usize, from: usize) usize {
++        var d: usize = 0;
++        var it = s.map.valueIterator();
++        while (it.next()) |x| if (x.slot == slot and x.buf != null and x.at > from) {
++            d = @max(d, x.at);
++        };
++        return d;
++    }
++
+     /// Valid states on `slot` (a fresh pass there ends them all).
+     pub fn on(s: *const Store, slot: usize) usize {
+         var n: usize = 0;
+@@ -95,34 +166,62 @@ pub const Store = struct {
+     }
+ };
+ 
+-/// The slot's rings and conv states to (out) or from `buf`, layer after layer.
+-fn copy(d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *const fw.State, slot: usize, buf: u64, out: bool) !void {
+-    const rb = ringBytes(c, st);
+-    const sb = scaleBytes(st);
++/// The slot's rings and conv states to (out) or from `buf`, layer after layer: each plane's `n` kept positions
++/// back to back, then the conv states.
++fn copy(d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *const fw.State, slot: usize, buf: u64, at: usize, out: bool) !void {
++    const ring = st.ring[0];
++    const n = positions(c, st, at);
++    const run = ringRun(ring, at, n);
++    const crow = codeRow(c, st);
++    const srow = scaleRow(st);
+     var off: u64 = 0;
+     for (0..c.layers) |i| {
+         if (c.layer[i] != .sliding) continue;
+         for ([_]u64{ st.kc[i], st.vc[i] }) |base| {
+-            const src = base + slot * rb;
+-            try move(d, stream, if (out) buf + off else src, if (out) src else buf + off, rb);
+-            off += rb;
++            try plane(d, stream, base + slot * st.kv * ring * crow, buf + off, ring, crow, st.kv, run, out);
++            off += n * st.kv * crow;
+         }
+-        if (st.kv8 or st.kv4) {
++        if (srow > 0) {
+             for ([_]u64{ st.ks[i], st.vs[i] }) |base| {
+-                const src = base + slot * sb;
+-                try move(d, stream, if (out) buf + off else src, if (out) src else buf + off, sb);
+-                off += sb;
++                try plane(d, stream, base + slot * st.kv * ring * srow, buf + off, ring, srow, st.kv, run, out);
++                off += n * st.kv * srow;
+             }
+         }
+     }
+     for (st.conv) |cv| for (cv, 0..) |base, j| {
+-        const n = 3 * (if (j < 2) st.kv * c.head_dim else @as(usize, c.hidden)) * 4;
+-        const src = base + slot * n;
+-        try move(d, stream, if (out) buf + off else src, if (out) src else buf + off, n);
+-        off += n;
++        const per = 3 * (if (j < 2) st.kv * c.head_dim else @as(usize, c.hidden)) * 4;
++        const src = base + slot * per;
++        try move(d, stream, if (out) buf + off else src, if (out) src else buf + off, per);
++        off += per;
+     };
+ }
+ 
++/// One plane's kept positions to (out) or from `buf`: `heads` key heads of `row` bytes a position, `ring` positions
++/// a head, the window's run then its wrapped rest.
++fn plane(d: *const cuda.Driver, stream: cuda.Stream, ring_addr: u64, buf: u64, ring: usize, row: usize, heads: usize, run: Run, out: bool) !void {
++    var two: [2]Piece = undefined;
++    for (two[0..pieces(row, heads, run, &two)]) |p| try runCopy(d, stream, ring_addr + p.ring, ring * row, buf + p.buf, p.width, heads, out);
++}
++
++/// One copy of a plane's kept positions: `width` bytes a head, `ring` bytes into each head's ring and from `buf`
++/// bytes into the state's plane, head after head.
++const Piece = struct { ring: usize, buf: usize, width: usize };
++
++/// The plane's copies (how many): the window's run, then the rest that wrapped to the ring's start.
++fn pieces(row: usize, heads: usize, run: Run, out: *[2]Piece) usize {
++    out[0] = .{ .ring = run.first * row, .buf = 0, .width = run.count * row };
++    if (run.rest == 0) return 1;
++    out[1] = .{ .ring = 0, .buf = run.count * row * heads, .width = run.rest * row };
++    return 2;
++}
++
++/// `heads` rows of `width` bytes a side, each side's rows its pitch apart: a run of positions packed head after head.
++fn runCopy(d: *const cuda.Driver, stream: cuda.Stream, ring_addr: u64, ring_pitch: usize, buf: u64, width: usize, heads: usize, out: bool) !void {
++    var p: cuda.abi.Memcpy2D = .{ .src = ring_addr, .src_pitch = ring_pitch, .dst = buf, .dst_pitch = width, .width = width, .height = heads };
++    if (!out) p = .{ .src = buf, .src_pitch = width, .dst = ring_addr, .dst_pitch = ring_pitch, .width = width, .height = heads };
++    try d.check(d.api.cuMemcpy2DAsync_v2(&p, stream.handle), "cuMemcpy2DAsync");
++}
++
+ fn move(d: *const cuda.Driver, stream: cuda.Stream, dst: u64, src: u64, n: usize) !void {
+     try d.check(d.api.cuMemcpyDtoDAsync_v2(dst, src, n, stream.handle), "cuMemcpyDtoDAsync");
+ }
+@@ -132,5 +231,97 @@ test "kept: a state at 1M holds 40 sliding layers' rings of a slot, not the glob
+     for (0..c.layers) |i| c.layer[i] = if (i % 6 == 5) .global else .sliding;
+     const st: fw.State = .{ .gpa = std.testing.allocator, .ring = .{ 3072, 1048576 }, .kv = 4 };
+     // 40 layers x K and V x 4 key heads x 3,072 slots x 128 x 2 B = 240 MiB, plus the conv states
+-    try std.testing.expectEqual(@as(u64, 240 << 20) + 7, bytes(&c, &st, 7));
++    try std.testing.expectEqual(@as(u64, 240 << 20) + 7, bytes(&c, &st, 1 << 20, 7));
++}
++
++test "kept: a state's window is its layers' last 1,024 ring positions, 22.5 MiB of int4 codes and scales at 40 layers" {
++    var c: cfg.Config = .{};
++    var sliding: usize = 0;
++    for (0..c.layers) |i| {
++        c.layer[i] = if (i % 6 == 5) .global else .sliding;
++        sliding += @intFromBool(c.layer[i] == .sliding);
++    }
++    try std.testing.expectEqual(@as(usize, 40), sliding);
++    const st: fw.State = .{ .gpa = std.testing.allocator, .ring = .{ 5120, 1048576 }, .kv = 4, .kv4 = true };
++    // 40 layers x K and V x 4 key heads x 1,024 positions x (64 code + 8 scale) B = 22.5 MiB
++    try std.testing.expectEqual(@as(u64, 23_592_960) + 7, keptBytes(&c, &st, 1024, 7));
++    // a short prompt keeps only the positions it has
++    try std.testing.expectEqual(@as(u64, 23_592_960) / 4 + 7, keptBytes(&c, &st, 256, 7));
++    // and the whole ring is what the flag leaves unset: 40 layers x K and V x 4 key heads x 5,120 x (64 + 8) B
++    try std.testing.expectEqual(@as(u64, 40 * 2 * 4 * 5120 * 72) + 7, keptBytes(&c, &st, 5120, 7));
++}
++
++test "kept: a window maps back to the ring slots its positions were written at, wrapped or not" {
++    // 5,120 slots, 1,024-position window: positions 3,072..4,095 of a first pass, then 4,976..5,999 after a wrap
++    try std.testing.expectEqualDeep(Run{ .first = 3072, .count = 1024, .rest = 0 }, ringRun(5120, 4096, 1024));
++    try std.testing.expectEqualDeep(Run{ .first = 4976, .count = 144, .rest = 880 }, ringRun(5120, 6000, 1024));
++    try std.testing.expectEqualDeep(Run{ .first = 0, .count = 1024, .rest = 0 }, ringRun(5120, 1024, 1024));
++    // a short prompt, and the whole ring (the default): every slot from 0, then the rotation past the ring's end
++    try std.testing.expectEqualDeep(Run{ .first = 0, .count = 100, .rest = 0 }, ringRun(5120, 100, 100));
++    try std.testing.expectEqualDeep(Run{ .first = 0, .count = 5120, .rest = 0 }, ringRun(5120, 4096, 5120));
++    try std.testing.expectEqualDeep(Run{ .first = 0, .count = 5120, .rest = 0 }, ringRun(5120, 6000, 5120));
++}
++
++test "kept: a cut whose window straddles the ring's end keeps both runs (cut > ring, cut mod ring in 1..1,023)" {
++    // TF_INKLING2_STABLE_PREFILL cuts anywhere a request's boundaries fall: just past the ring's end, one position
++    // short of a whole window past it, and 11 + 5 * 4,096 (the fifth full pass after an 11-token template)
++    try std.testing.expectEqualDeep(Run{ .first = 4097, .count = 1023, .rest = 1 }, ringRun(5120, 5121, 1024));
++    try std.testing.expectEqualDeep(Run{ .first = 5119, .count = 1, .rest = 1023 }, ringRun(5120, 6143, 1024));
++    try std.testing.expectEqualDeep(Run{ .first = 4776, .count = 344, .rest = 680 }, ringRun(5120, 5800, 1024));
++    try std.testing.expectEqualDeep(Run{ .first = 4107, .count = 1013, .rest = 11 }, ringRun(5120, 20491, 1024));
++    // the cuts beside them do not wrap: the served turns' ends, the first full passes, a window that ends the ring
++    for ([_]usize{ 11, 32, 4107, 5120, 6144, 6745, 6773, 8203, 12299, 16395, 28672 }) |at| try std.testing.expectEqual(@as(usize, 0), ringRun(5120, at, @min(at, 1024)).rest);
++    // every cut: the runs are the window's positions in order, each at its own slot, and wrap exactly in that range
++    for (1..4 * 5120 + 2) |at| {
++        const n: usize = @min(at, 1024);
++        const run = ringRun(5120, at, n);
++        try std.testing.expectEqual(n, run.count + run.rest);
++        try std.testing.expectEqual((at - n) % 5120, run.first);
++        try std.testing.expect(run.first + run.count <= 5120);
++        if (run.rest > 0) try std.testing.expectEqual(@as(usize, 0), (at - n + run.count) % 5120);
++        try std.testing.expectEqual(at > 5120 and at % 5120 >= 1 and at % 5120 <= 1023, run.rest > 0);
++    }
++}
++
++test "kept: a window saved at any cut restores every position the next pass reads to its own ring slot" {
++    // a plane of 2 key heads, 3 bytes a position, in host memory; the copies are runCopy's rows (its pitches)
++    const ring = 5120;
++    const window = 1024;
++    const row = 3;
++    const heads = 2;
++    const a = std.testing.allocator;
++    const live = try a.alloc(u8, heads * ring * row);
++    defer a.free(live);
++    const kept = try a.alloc(u8, heads * window * row);
++    defer a.free(kept);
++    const tag = struct {
++        fn of(head: usize, p: usize, b: usize) u8 {
++            return @truncate((p *% 131 +% head *% 17 +% b *% 7) ^ (p >> 8));
++        }
++    }.of;
++    for ([_]usize{ 11, 1024, 4107, 5120, 5121, 5800, 6143, 6144, 6745, 6773, 10240, 10241, 20491, 28672 }) |at| {
++        const n: usize = @min(at, window);
++        // the ring as the passes left it: position p at slot p % ring, the last `ring` positions before the cut
++        @memset(live, 0);
++        for (0..heads) |h| for (at -| ring..at) |p| for (0..row) |b| {
++            live[h * ring * row + (p % ring) * row + b] = tag(h, p, b);
++        };
++        var two: [2]Piece = undefined;
++        const count = pieces(row, heads, ringRun(ring, at, n), &two);
++        @memset(kept, 0xee);
++        var filled: usize = 0;
++        for (two[0..count]) |piece| for (0..heads) |h| {
++            @memcpy(kept[piece.buf + h * piece.width ..][0..piece.width], live[piece.ring + h * ring * row ..][0..piece.width]);
++            filled += piece.width;
++        };
++        try std.testing.expectEqual(heads * n * row, filled); // keptBytes' share of this plane, no more
++        // another conversation's passes overwrite the slot, then the state goes back
++        @memset(live, 0x55);
++        for (two[0..count]) |piece| for (0..heads) |h| {
++            @memcpy(live[piece.ring + h * ring * row ..][0..piece.width], kept[piece.buf + h * piece.width ..][0..piece.width]);
++        };
++        for (0..heads) |h| for (at - n..at) |p| for (0..row) |b| {
++            try std.testing.expectEqual(tag(h, p, b), live[h * ring * row + (p % ring) * row + b]);
++        };
++    }
+ }
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 860d16746..3318fba9a 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -22,6 +22,7 @@ pub const max_rows = engine.window_rows;
+ const Lane = struct {
+     slot: u32,
+     first: ?u64 = null,
++    upgrade_at: ?usize = null, // a target-only borrow to refresh if the cold pass reaches it
+     fill: ?usize = null, // a prompt pass going a chunk at a time: where its next chunk starts
+     pictures: bool = false, // an image prompt: never resumed from or kept in the prompt cache
+ };
+@@ -43,12 +44,15 @@ pub const Lanes = struct {
+     drawn: [ring]u32 = undefined,
+     next: u64 = 0,
+     shared: u64 = 0, // forwards that held several streams' windows
++    completed_requests: u64 = 0,
++    last_used: []u64 = &.{}, // a stable-prefill slot's most recent release
+     bits: ?cuda.HostBuffer = null, // host-mapped grammar masks [shared_rows][max_words], allocated on first structured request
+     bits_dev: u64 = 0,
+ 
+     pub fn deinit(self: *Lanes) void {
+         if (self.bits) |*b| b.free();
+         self.lanes.deinit(self.x.e.gpa);
++        self.x.e.gpa.free(self.last_used);
+         self.x.deinit();
+     }
+ 
+@@ -136,14 +140,16 @@ pub const Lanes = struct {
+         return h;
+     }
+ 
+-    fn taken(self: *const Lanes, slot: usize) bool {
++    pub fn taken(self: *const Lanes, slot: usize) bool {
+         var it = self.lanes.valueIterator();
+         while (it.next()) |l| if (l.slot == slot) return true;
+         return false;
+     }
+ 
+     /// A free slot: the kept state's when it is free, else the free one holding the fewest kept states.
++    /// Stable prefill weighs reusable prompt rows and how recently a slot was used.
+     fn pick(self: *const Lanes, s: *const lanes.Stream) !u32 {
++        if (self.x.e.stable_prefill) return self.stableSlot(s);
+         if (s.reuse.saved) |saved| {
+             const k: *const follow.Kept = @ptrCast(@alignCast(saved));
+             if (self.x.e.states.where(k.id)) |w| if (!self.taken(w.slot)) return @intCast(w.slot);
+@@ -161,6 +167,35 @@ pub const Lanes = struct {
+         return best orelse error.NoFreeSlot;
+     }
+ 
++    /// The cheapest free slot weighs the kept rows it would replace and any borrowed prefix it would have to replay.
++    fn stableSlot(self: *const Lanes, s: *const lanes.Stream) !u32 {
++        const st = &self.x.e.states;
++        var home: ?usize = null;
++        var cached_at: usize = 0;
++        if (s.prompt_logprobs == null) if (s.reuse.saved) |saved| {
++            const k: *const follow.Kept = @ptrCast(@alignCast(saved));
++            if (st.where(k.id)) |w| if (!self.taken(w.slot) and self.canResume(s, k.id)) {
++                home = w.slot;
++                cached_at = w.at;
++            };
++        };
++        var best: ?SlotChoice = null;
++        for (self.last_used, 0..) |last_used, i| {
++            if (self.taken(i)) continue;
++            const depth = st.deepest(i, 0);
++            const start = if (home == i) cached_at else 0;
++            const choice: SlotChoice = .{
++                .slot = @intCast(i),
++                .loss = depth -| start,
++                .replay = cached_at - start,
++                .last_used = last_used,
++                .empty = depth == 0,
++            };
++            if (best == null or choice.precedes(best.?, self.completed_requests, self.last_used.len)) best = choice;
++        }
++        return if (best) |choice| choice.slot else error.NoFreeSlot;
++    }
++
+     /// The stream's slot bound.
+     fn bind(self: *Lanes, s: *const lanes.Stream) !*Lane {
+         const l = self.lanes.getPtr(s) orelse return error.UnknownStream;
+@@ -177,15 +212,21 @@ pub const Lanes = struct {
+         const ids = s.prompt();
+         if (ids.len + s.max_new + max_rows >= self.x.e.capacity) return error.PromptTooLong;
+         if (s.images.len > 0 and self.x.e.vision == null) return error.NoVision;
++        if (self.x.e.stable_prefill and self.last_used.len < self.x.e.slotCount()) {
++            const old = self.last_used.len;
++            self.last_used = try self.x.e.gpa.realloc(self.last_used, self.x.e.slotCount());
++            @memset(self.last_used[old..], 0);
++        }
+         const l = try claim(&self.lanes, self.x.e.gpa, s, self);
+         l.fill = null;
+         l.first = null;
++        l.upgrade_at = null;
+         l.pictures = s.images.len > 0;
+         errdefer _ = self.lanes.remove(s);
+         try self.x.bind(l.slot);
+         try self.x.begin(s.sampling);
+         s.cached = 0;
+-        const from = if (s.prompt_logprobs != null) null else self.resumeFrom(s, ids.len, l.slot);
++        const from = if (s.prompt_logprobs != null) null else self.resumeFrom(s, ids.len, l);
+         if (l.pictures) {
+             // core's cache_images.zig already keys kept states by every image's exact (at, tokens, gh, gw, hash),
+             // so image-bearing conversations can resume and keep safely; only encode images past the resumed prefix.
+@@ -209,12 +250,28 @@ pub const Lanes = struct {
+         return from;
+     }
+ 
++    fn canResume(self: *const Lanes, s: *const lanes.Stream, id: u64) bool {
++        const e = self.x.e;
++        return !s.drafts or e.cache_drafter == null or e.states.draftBuffer(id) != null;
++    }
++
+     /// The stream's kept state, where its pass starts (null: none, off the grid, another slot's, or overwritten).
+-    fn resumeFrom(self: *Lanes, s: *lanes.Stream, len: usize, slot: u32) ?follow.Kept {
++    fn resumeFrom(self: *Lanes, s: *lanes.Stream, len: usize, l: *Lane) ?follow.Kept {
+         const saved = s.reuse.saved orelse return null;
+         const k: *const follow.Kept = @ptrCast(@alignCast(saved));
+         const w = self.x.e.states.where(k.id);
+-        if (k.at != s.reuse.at or k.at == 0 or k.at >= len or w == null or w.?.slot != slot) {
++        // TF_INKLING2_STABLE_PREFILL: admission may have borrowed this entry before a different stream claimed its
++        // slot. The borrow goes back unused, so the live state stays for after that stream leaves, and this pass
++        // starts at 0 under the same cuts: the same bits.
++        if (self.x.e.stable_prefill and w != null and k.at == s.reuse.at and k.at > 0 and k.at < len) {
++            const complete = self.canResume(s, k.id);
++            if (!complete or w.?.slot != l.slot) {
++                if (!complete) l.upgrade_at = k.at;
++                s.reuse.saved = null;
++                return null;
++            }
++        }
++        if (k.at != s.reuse.at or k.at == 0 or k.at >= len or w == null or w.?.slot != l.slot) {
+             s.reuse_failed = true;
+             s.reuse_error = if (k.at == 0 or k.at >= len) error.SnapshotNotPrefix else if (k.at != s.reuse.at) error.SnapshotOutOfStep else error.SnapshotStale;
+             return null;
+@@ -224,10 +281,10 @@ pub const Lanes = struct {
+     }
+ 
+     /// The prompt pass stands at `at` (a chunk start): the store keeps the state there when it marked it.
+-    fn mark(s: *lanes.Stream, at: usize) void {
++    fn mark(s: *lanes.Stream, at: usize, upgrade_at: ?usize) void {
+         if (at == 0) return;
+         const hook = s.reuse.hook orelse return;
+-        if (std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(at)) == null) return;
++        if (upgrade_at != at and std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(at)) == null) return;
+         hook.at(hook.ptr, s, @intCast(at));
+     }
+ 
+@@ -246,10 +303,12 @@ pub const Lanes = struct {
+         var at: usize = if (from) |r| r.at else 0;
+         var resume_id: ?u64 = if (from) |r| r.id else null;
+         var rows: usize = engine.prompt_rows;
++        const upgrade_at = self.lanes.getPtr(s).?.upgrade_at;
+         while (true) : (at += rows) {
+-            if (resume_id == null) mark(s, at);
++            if (resume_id == null) mark(s, at, upgrade_at);
+             rows = self.passRows(s, at);
+             const done = try self.x.chunk(s.prompt(), at, rows, resume_id, .{ .ptr = s, .check = cancelled });
++            lanes.prefill_widths.completed(self.x.e.gpa, s, @min(rows, s.prompt().len - at));
+             s.fill_at.store(@intCast(@min(s.prompt().len, at + rows)), .monotonic);
+             if (sink) |k| {
+                 const end = @min(s.prompt().len, at + rows);
+@@ -272,9 +331,10 @@ pub const Lanes = struct {
+         if (going != null) try self.x.bind(l.slot);
+         const at = going orelse if (from) |r| r.at else 0;
+         errdefer l.fill = null;
+-        if (from == null) mark(s, at);
++        if (from == null) mark(s, at, l.upgrade_at);
+         const rows = self.passRows(s, at);
+         const done = try self.x.chunk(s.prompt(), at, rows, if (from) |r| r.id else null, .{ .ptr = s, .check = cancelled });
++        lanes.prefill_widths.completed(self.x.e.gpa, s, @min(rows, s.prompt().len - at));
+         s.fill_at.store(@intCast(@min(s.prompt().len, at + rows)), .monotonic);
+         if (done) |first| {
+             l.first = self.take(first);
+@@ -288,6 +348,8 @@ pub const Lanes = struct {
+     /// The rows the pass at `at` takes: two grid steps (TF_INKLING2_PROMPT_ROWS=4096) unless the cache marked the
+     /// state between them, which only a pass that ends there can keep (mark runs at each pass's start).
+     fn passRows(self: *const Lanes, s: *const lanes.Stream, at: usize) usize {
++        // TF_INKLING2_STABLE_PREFILL: the request's own cuts, whatever the cache marked or had room for
++        if (self.x.e.stable_prefill) return engine.plannedRows(self.x.e.pass_rows, at, s.chunks);
+         const marks: []const u32 = if (s.reuse.hook != null) s.reuse.marks else &.{};
+         if (self.x.e.tail_merge) return engine.tailAt(self.x.e.pass_rows, at, marks, s.prompt_len);
+         return engine.passAt(self.x.e.pass_rows, at, marks);
+@@ -425,6 +487,10 @@ pub const Lanes = struct {
+     fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
+         const self = of(ptr);
+         const kv = self.lanes.fetchRemove(s) orelse return;
++        if (self.x.e.stable_prefill) {
++            self.completed_requests += 1;
++            self.last_used[kv.value.slot] = self.completed_requests;
++        }
+         self.x.release(kv.value.slot) catch |err| std.log.err("releasing slot {d}: {s}", .{ kv.value.slot, @errorName(err) });
+         if (self.lanes.count() == 0) self.x.idle() catch |err| std.log.err("the other ranks' idle step: {s}", .{@errorName(err)});
+     }
+@@ -457,6 +523,48 @@ test "lanes: a new stream's slot is chosen before its entry exists, and a failed
+     try std.testing.expect(map.get(&streams[2]) == null);
+ }
+ 
++const SlotChoice = struct {
++    slot: u32 = 0,
++    loss: usize = 0,
++    replay: usize = 0,
++    last_used: u64 = 0,
++    empty: bool = false,
++
++    fn cost(choice: SlotChoice, completed: u64, slots: usize) usize {
++        // Preserve the value of deep hits for two slot rotations. After that, an idle conversation can be
++        // replaced regardless of its depth. Replaying a borrowed prefix still costs its actual rows.
++        const idle = completed - choice.last_used > 2 * slots;
++        return choice.replay + if (idle) @as(usize, 0) else choice.loss;
++    }
++
++    fn precedes(choice: SlotChoice, other: SlotChoice, completed: u64, slots: usize) bool {
++        const choice_cost = choice.cost(completed, slots);
++        const other_cost = other.cost(completed, slots);
++        if (choice_cost != other_cost) return choice_cost < other_cost;
++        if (choice.replay != other.replay) return choice.replay < other.replay;
++        if (choice.empty != other.empty) return choice.empty;
++        return choice.last_used < other.last_used;
++    }
++};
++
++test "stable prefill preserves a useful resume and leaves a recent conversation behind a shallow borrow" {
++    const empty: SlotChoice = .{ .empty = true, .replay = 11 };
++    const shallow: SlotChoice = .{ .loss = 6745 - 11, .last_used = 8 };
++    const deep: SlotChoice = .{ .loss = 28, .last_used = 8 };
++    try std.testing.expect(empty.precedes(shallow, 9, 4));
++    try std.testing.expect(deep.precedes(.{ .empty = true, .replay = 6745 }, 9, 4));
++    try std.testing.expect((SlotChoice{ .loss = 11, .last_used = 8 }).precedes(empty, 9, 4));
++}
++
++test "stable prefill ages out an idle deep conversation even without a borrowed prefix" {
++    const longest: SlotChoice = .{ .loss = 1000000, .last_used = 10 };
++    const recent: SlotChoice = .{ .loss = 4000, .last_used = 16 };
++    try std.testing.expect(recent.precedes(longest, 18, 4));
++    try std.testing.expect(longest.precedes(recent, 19, 4));
++    try std.testing.expect(longest.precedes(.{ .loss = 8000, .last_used = 11 }, 21, 4));
++    try std.testing.expect((SlotChoice{ .empty = true }).precedes(longest, 19, 4));
++}
++
+ /// TF_INKLING2_VERIFY_TRACE=1: rank 0 logs each verify forward's rows, streams and wall ms (through its sampled rows).
+ pub fn trace() bool {
+     const S = struct {
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index 1a1192473..c25aa74de 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -272,11 +272,43 @@ fn reserveFn(ptr: *anyopaque, streams: u32) anyerror!void {
+     try own.lanes.x.reserve(streams);
+ }
+ 
++/// Reuse needs a live snapshot in an idle slot. With stable prefill, it also needs matching producer cuts.
++/// The store checks the slot on the lane host's engine thread, which alone claims and releases lanes.
++pub fn configurePromptCache(ptr: *anyopaque, store: anytype) void {
++    const own: *Owned = @ptrCast(@alignCast(ptr));
++    if (own.e.stable_prefill) {
++        store.rules.planned = true;
++        store.rules.match_chunk_starts = true;
++        store.rules.grid = @intCast(own.e.pass_rows);
++        store.upgrade = struct {
++            fn check(target: *anyopaque, saved: *anyopaque, at: u32) bool {
++                const o: *Owned = @ptrCast(@alignCast(target));
++                const d = o.e.cache_drafter orelse return false;
++                const k: *const follow.Kept = @ptrCast(@alignCast(saved));
++                return o.e.states.draftBuffer(k.id) == null and d.keptBytes(o.e.slot, at) != 0;
++            }
++        }.check;
++    }
++    store.availability = struct {
++        fn check(target: *anyopaque, saved: *anyopaque) @TypeOf(store.*).Availability {
++            const o: *Owned = @ptrCast(@alignCast(target));
++            const k: *const follow.Kept = @ptrCast(@alignCast(saved));
++            const state = o.e.states.where(k.id) orelse return .stale;
++            return if (o.lanes.taken(state.slot)) .busy else .ready;
++        }
++    }.check;
++}
++
++/// TF_INKLING2_STABLE_PREFILL: the pass arithmetic the server cuts each request under (null: off, its own starts).
++pub fn promptPlan(ptr: *anyopaque) ?engine.Planned {
++    const own: *Owned = @ptrCast(@alignCast(ptr));
++    return if (own.e.stable_prefill) engine.planned(own.e.pass_rows, own.e.tail_merge) else null;
++}
++
+ /// A state kept at `at`: its bytes on this rank (rings and conv states; the global rows stay in their slot).
+ pub fn snap_bytes(ptr: *anyopaque, at: u32) u64 {
+-    _ = at;
+     const own: *Owned = @ptrCast(@alignCast(ptr));
+-    return own.e.stateBytes();
++    return own.e.stateBytes(at);
+ }
+ 
+ /// The prompt pass stands at `at` (a mark at a chunk start): every rank copies the state there under one new id.
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index 528964731..219e17477 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -412,6 +412,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+             if (disk) |rows| rows.deinit();
+             h.store = null;
+         }
++        if (@hasDecl(F, "configurePromptCache")) F.configurePromptCache(loaded.target, store);
+         try kv_pages.store(F, store, loaded, kept); // its snapshot slots, before a disk probe takes one
+         h.store = store;
+         if (o.learn_conversations) if (o.learn) |root| {
+@@ -468,6 +469,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+         .context_window = @intCast(window),
+         .prefill_step = snaps.requestStep(F),
+         .prefill_min_chunk = snaps.requestMinimum(F),
++        .prefill_plan = snaps.stablePlan(F, loaded.target),
+         .startup = h.startup,
+         .cuda_pool_after_warmup = pool_sizing,
+         .policy = if (@hasField(@TypeOf(loaded), "policy")) loaded.policy else "",
+diff --git a/zig/src/native/cuda_snaps.zig b/zig/src/native/cuda_snaps.zig
+index 7e8382f68..e2bf0fde6 100644
+--- a/zig/src/native/cuda_snaps.zig
++++ b/zig/src/native/cuda_snaps.zig
+@@ -50,6 +50,15 @@ pub fn requestStep(comptime F: type) u32 {
+     return requestStepFor(F, @import("profile").lookup(F.request_starts_switch));
+ }
+ 
++/// A family's `promptPlan` (its passes end at Request.chunks alone) as the server's request-derived plan, under
++/// the store's own lookahead, gap and interior rows (null: the family has none, or it is off).
++pub fn stablePlan(comptime F: type, target: anytype) ?api.prompt_cache.stable_cuts.Spec {
++    if (!@hasDecl(F, "promptPlan")) return null;
++    const p = F.promptPlan(target) orelse return null;
++    const rules = cacheRules(F);
++    return .{ .step = p.step, .half = p.half, .tiled = p.tiled, .lookahead = rules.lookahead, .near = rules.min_gap, .inner = p.inner };
++}
++
+ /// An invariant family keeps every message start (1); an opted-in family keeps each or its `request_min_chunk` apart.
+ pub fn requestMinimum(comptime F: type) u32 {
+     if (snapInvariant(F)) return 1;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 5c54e4560..20d84266b 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -183,11 +183,14 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_GLM_WORLD", .scope = .glm, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_RANK", .scope = .minimax_m3, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
+     .{ .name = "TF_INKLING2_VISION_SCRATCH_GROW", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the vision tower's scratch and its cuBLASLt workspace grow to the image being encoded, weights resident, and each slot's image rows take their buffer on first use; a text-only load reserves none of them; the same bits; unset or blank is 0: tower scratch sized at load for 4,096 visual tokens and every slot's rows made with its slot)" },
++    .{ .name = "TF_INKLING2_KEEP_WINDOW_FULL_CHARGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (charge compact snapshots at full-ring size for matched cache-policy comparisons; default 0)" },
++    .{ .name = "TF_INKLING2_STABLE_PREFILL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt's passes end where the request alone puts them, never where the prompt cache's marks or room do: before the first user's text, at each reply header, at other message starts 256 tokens on, at the history's end, a long stretch's interior cut and the pass grid with its tail merge between; a kept state resumes only under the cuts its own pass took and while its slot holds it free, so a resumed reply has the cold reply's bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_RANK", .scope = .inkling2, .kind = .u32, .forms = "a whole rank index, 0..world-1 (unset with TF_INKLING2_WORLD gives one rank)" },
+     .{ .name = "TF_INKLING2_WORLD", .scope = .inkling2, .kind = .u32, .min = 1, .forms = "a whole rank count, 2 or 4 on CUDA (unset with TF_INKLING2_RANK gives one rank)" },
+     .{ .name = "TF_INKLING2_ATTN_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: decode rows read e4m3 row-scaled copies of the q, gate and o projections; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DENSE_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: BF16 dense checkpoints load q, k, v, r, gate and o as 8-bit weights, int8 codes with an fp32 scale a 128-column group, and free the bf16 copies; decode on 8-bit rows, prompt GEMMs on a bf16 expansion made a layer ahead; replaces TF_INKLING2_ATTN_FP8; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_HEAD_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: a BF16 checkpoint's head rows load as 8-bit weights, int8 codes with an fp32 scale a 128-column group, and the bf16 copy is freed; the DSpark drafter keeps its own head; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_KEEP_WINDOW", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a kept prompt state copies only the sliding ring positions the next pass reads back, the 1,024-token window behind its first row, each back at the ring slot its position was written at; the state restores to the same bits, and cache admission charges the smaller size; unset or blank is 0, the whole 5,120-slot ring of a 4,096-row pass)" },
+     .{ .name = "TF_INKLING2_EXL3_FAST", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: EXL3 mcg experts decode on tf_exl3_grouped_dec_1 and, from 768 rows with uniform 2-4 bit widths, run the 64-member tiled prompt kernels, fp32 sums in another order; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT_ROWS", .scope = .inkling2, .kind = .u32, .forms = "2048 or 4096: the most rows one prompt pass takes (the prompt cache keeps states on a 2,048-row grid either way, and a pass stops at a mark the cache wants); unset or blank is 4096 when TF_INKLING2_EXL3_FAST=1 and every layer's EXL3 experts take the tiled prompt kernels, else 2048" },
+     .{ .name = "TF_INKLING2_EXL3_PROMPT_128", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tiled EXL3 mcg prompt calls of 3,072 rows and more take 128-member items, each expert's weights decoded once per 128 of its rows, the same bits; 0: 64-member items, measured faster on GB10; unset or blank is 0)" },
+@@ -211,6 +214,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_ROUND_PROFILE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: /metrics carries engine_rounds_total and engine_step/verify/draft seconds; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_SHARED_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a shared verify forward's ms by its total rows, for the depth rule (unset: none)" },
+     .{ .name = "TF_INKLING2_DSPARK_DEBUG", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each DSpark block's drafts and its features' scale; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_DSPARK_AUDIT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each DSpark absorb's shape and first/last tap-row hashes, each hold's drafts and each hold's verify grant with its chances and overhead/row prices, for resume bit checks; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_DSPARK_AUDIT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each DSpark absorb's shape and first/last tap-row hashes, each hold's drafts and each hold's verify grant with its chances and overhead/row prices, for resume bit checks; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_TAP48_PRENORM", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's tap 48 is the last layer's output before the final mix and norm; unset or blank is 0, the normed row)" },
+     .{ .name = "TF_INKLING2_TAP_SHIFT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's taps 5..41 are those layers' outputs, not their inputs; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ORDERED_EXCHANGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt-call partials meet as an ordered fp32 reduce-scatter and a bf16 all-gather; unset or blank is 1)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index dc3811bc9..de96c9bf9 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -139,8 +139,12 @@ const valid = [_]Case{
+     .{ .name = "TF_ROCE_GID_INDEX", .raw = "2147483647", .n = 2147483647 },
+     .{ .name = "TF_MINIMAX_RANK", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_VISION_SCRATCH_GROW", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_KEEP_WINDOW_FULL_CHARGE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_STABLE_PREFILL", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_DSPARK_AUDIT", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_RANK", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_WORLD", .raw = "2", .n = 2 },
++    .{ .name = "TF_INKLING2_KEEP_WINDOW", .raw = "1", .n = 1 },
+     .{ .name = "TF_MINIMAX_WORLD", .raw = "2", .n = 2 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "0", .n = 0 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "1", .n = 1 },
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index da7760880..c2bf1accd 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -207,7 +207,8 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+         if (input.max_tokens != null and limit > room) return cx.fail(.context_length, "{s} {d} tokens, but the rendered prompt has {d} tokens and requests {d} reply tokens, which exceeds the context window. Reduce the prompt to at most {d} prompt tokens or request at most {d} reply tokens, including chat template and thinking tokens.", .{ errors.context_limit, window, n, limit, @max(0, window - limit), room });
+         limit = if (input.fill_room) room else @min(limit, room);
+     }
+-    const system_len: usize = if (input.prompt != null) 0 else prompt_mod.systemPrefixLen(srv, cx, input.messages, input.tools, rendered.ids, thinking, effort);
++    const first_text: usize = if (input.prompt != null) 0 else prompt_mod.firstUserText(srv, cx, input.messages, input.tools, rendered.ids, thinking, effort);
++    const system_len: usize = if (first_text >= 512) first_text else 0; // prompt_mod.systemPrefixLen
+     var shared: std.ArrayList(u32) = .empty;
+     if (system_len > 0) for ([_]i64{ @as(i64, @intCast(system_len)) - 2048, @as(i64, @intCast(system_len)) - 512, @intCast(system_len) }) |cut| {
+         if (cut >= 512) try shared.append(a, @intCast(cut));
+@@ -230,7 +231,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+         .shared_prefixes = shared.items,
+         .message_starts = rendered.message_starts,
+         // a cut before the conversation's own text: fresh sessions resume their whole harness
+-        .chunks = try srv.chunks.request(a, rendered.ids, system_len),
++        .chunks = if (srv.info.prefill_plan) |plan| try srv.chunks.stable(a, plan, rendered, first_text) else try srv.chunks.request(a, rendered.ids, system_len),
+         // from the tokens alone, for every request: cached states are keyed by tokens
+         .decode_spans = try prompt_mod.replySpans(srv, cx, rendered.ids),
+         .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",
+diff --git a/zig/src/server/chunk_plan.zig b/zig/src/server/chunk_plan.zig
+index 930fbb62d..303547aa0 100644
+--- a/zig/src/server/chunk_plan.zig
++++ b/zig/src/server/chunk_plan.zig
+@@ -1,6 +1,7 @@
+ //! Where prefill chunks start (Python's PrefillPlan, message_markers): prompts agreeing up to a cut alike up to it.
+ const std = @import("std");
+ const json = @import("json");
++const api = @import("engine_api");
+ const errors = @import("errors.zig");
+ const prompt = @import("prompt.zig");
+ const Server = @import("server.zig").Server;
+@@ -12,6 +13,7 @@ pub const Plan = struct {
+     step: u32 = 0, // 0: the engine cuts prompts itself
+     openers: []const u32 = &.{}, // the special tokens that open any message
+     assistant: []const u32 = &.{}, // the tokens that open an assistant message
++    assistant_end: ?u32 = null, // Inkling 2 closes a message after all of its assistant blocks
+     min_chunk: u32 = 256,
+ 
+     /// Resume points: every assistant message's start, and the second message's.
+@@ -57,6 +59,47 @@ pub const Plan = struct {
+     pub fn request(p: Plan, a: Allocator, ids: []const u32, system_len: usize) ![]const u32 {
+         return withCut(a, try p.starts(a, ids), if (p.step > 0) @intCast(@max(system_len, 1) - 1) else 0, ids.len, p.min_chunk);
+     }
++
++    /// Where an assistant reply begins. Inkling 2 may render several blocks in one reply, with a single
++    /// end-of-sampling token after all of them. Keep every header when the closing token is unproven or absent.
++    fn assistants(p: Plan, a: Allocator, r: prompt.Rendered) ![]const u32 {
++        if (p.assistant.len == 0) return &.{};
++        const end = if (r.no_suffix) p.assistant_end else null;
++        var out: std.ArrayList(u32) = .empty;
++        var proven = r.message_starts;
++        var first: ?usize = null;
++        for (r.ids, 0..) |id, i| {
++            if (end) |closing| {
++                // A proven message start or another role can interrupt the scan without an assistant close.
++                while (proven.len > 0 and proven[0] <= i) : (proven = proven[1..]) first = null;
++                if (id == closing) {
++                    if (first) |n| out.shrinkRetainingCapacity(n);
++                    first = null;
++                    continue;
++                }
++                if (id != p.assistant[0] and std.mem.indexOfScalar(u32, p.openers, id) != null) first = null;
++            }
++            if (!std.mem.startsWith(u32, r.ids[i..], p.assistant)) continue;
++            try out.append(a, @intCast(i));
++            if (first == null) first = out.items.len;
++        }
++        return out.items;
++    }
++
++    /// Info.prefill_plan: a request's cuts from the request alone (core/prompt_stable.zig), in place of `request`.
++    /// A reply's opening is a boundary (a turn's history ends before the reply the next turn sends back).
++    /// The other message starts are where the template and tokenizer prove them (message_starts.zig).
++    pub fn stable(p: Plan, a: Allocator, spec: api.prompt_cache.stable_cuts.Spec, r: prompt.Rendered, first_text: usize) ![]const u32 {
++        return api.prompt_cache.stable_cuts.of(a, spec, .{
++            .len = @intCast(r.ids.len),
++            .history_len = @intCast(r.history_len),
++            .first_text = @intCast(first_text),
++            .assistants = try p.assistants(a, r),
++            .messages = r.message_starts,
++            .back = @intFromBool(r.no_suffix),
++            .every = p.assistant.len == 0,
++        });
++    }
+ };
+ 
+ /// `starts` with `cut` too: a state kept just before a conversation's own text reads only shared tokens.
+@@ -117,7 +160,17 @@ pub fn markers(srv: *Server, a: Allocator, step: u32) !Plan {
+         if (i >= user.len or user[i] != t) break i;
+     } else null;
+     const special = header.len > 0 and srv.text.isSpecial(header[0]);
+-    return .{ .step = step, .openers = openers, .assistant = if (cut != null and special) header[0 .. cut.? + 1] else &.{} };
++    const assistant = if (cut != null and special) header[0 .. cut.? + 1] else &.{};
++    const assistant_end = inklingAssistantEnd(srv, assistant, pieces[1].items);
++    return .{ .step = step, .openers = openers, .assistant = assistant, .assistant_end = assistant_end };
++}
++
++fn inklingAssistantEnd(srv: *Server, header: []const u32, replies: []const []const u32) ?u32 {
++    if (!srv.text.native_inkling2 or header.len != 1 or srv.text.tokenId("<|message_model|>") != header[0]) return null;
++    const end = srv.text.tokenId("<|content_model_end_sampling|>") orelse return null;
++    if (!srv.text.isSpecial(end)) return null;
++    for (replies) |reply| if (reply[reply.len - 1] != end) return null;
++    return end;
+ }
+ 
+ fn render(srv: *Server, a: Allocator, talk: []Value, thinking: bool, generation: bool) ?[]const u32 {
+@@ -149,6 +202,53 @@ fn common(pieces: []const []const u32) []const u32 {
+     return first[0..n];
+ }
+ 
++test "turn starts: the request-derived cuts are the reply headers, the first user text and the history's end" {
++    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena_state.deinit();
++    const a = arena_state.allocator();
++    const spec: api.prompt_cache.stable_cuts.Spec = .{ .step = 4096, .half = 2048, .tiled = 128, .inner = 2048 };
++    // 12 template tokens, a user text, then two turns: a reply header (7) and a user header (5) each
++    const ids = try a.alloc(u32, 6800);
++    for (ids, 0..) |*t, i| t.* = @intCast(100 + i % 50);
++    for ([_]usize{ 6746, 6774 }) |i| ids[i] = 7;
++    for ([_]usize{ 10, 6756, 6784 }) |i| ids[i] = 5;
++    const p: Plan = .{ .step = 2048, .openers = &.{ 5, 7 }, .assistant = &.{7}, .min_chunk = 1 };
++    try std.testing.expectEqualSlices(u32, &.{ 6746, 6774 }, try p.assistants(a, .{ .ids = ids }));
++    // turn 3 of the served fixture: every earlier turn's history end is a cut, and the user starts 10 tokens on are not
++    const three: prompt.Rendered = .{ .ids = ids, .history_len = 6799, .message_starts = &.{ 6746, 6756, 6774, 6784 }, .no_suffix = true };
++    try std.testing.expectEqualSlices(u32, &.{ 11, 4107, 6745, 6773, 6799 }, try p.stable(a, spec, three, 12));
++    // turn 1 is its prefix: the same cuts below its own history end
++    const one: prompt.Rendered = .{ .ids = ids[0..6746], .history_len = 6745, .no_suffix = true };
++    try std.testing.expectEqualSlices(u32, &.{ 11, 4107, 6745 }, try p.stable(a, spec, one, 12));
++    // a template whose reply header the probe did not find: every proven message start is a boundary
++    const bare: Plan = .{ .step = 2048 };
++    try std.testing.expectEqualSlices(u32, &.{ 11, 4107, 6745, 6755, 6773, 6783, 6799 }, try bare.stable(a, spec, three, 12));
++    // a template with a generation suffix: its history ends where the next reply starts
++    const suffixed: prompt.Rendered = .{ .ids = ids[0..6776], .history_len = 6774, .message_starts = &.{ 6746, 6756 } };
++    try std.testing.expectEqualSlices(u32, &.{ 11, 4107, 6746, 6774 }, try p.stable(a, spec, suffixed, 12));
++}
++
++test "turn starts: Inkling 2 keeps the history before each reply and combines its internal blocks" {
++    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena_state.deinit();
++    const a = arena_state.allocator();
++    const plan: Plan = .{ .step = 16, .openers = &.{ 5, 6, 7 }, .assistant = &.{7}, .assistant_end = 8 };
++    // A user message, a reply with reasoning and two calls, a tool result, and the next reply.
++    const ids = [_]u32{ 5, 10, 11, 12, 7, 20, 21, 7, 22, 23, 7, 24, 25, 8, 6, 30, 31, 7, 32, 8, 5, 40, 41 };
++    const spec: api.prompt_cache.stable_cuts.Spec = .{ .step = 16 };
++    const cold: prompt.Rendered = .{ .ids = &ids, .history_len = 22, .message_starts = &.{ 4, 14, 17, 20 }, .no_suffix = true };
++    try std.testing.expectEqualSlices(u32, &.{ 4, 17 }, try plan.assistants(a, cold));
++    const cuts = try plan.stable(a, spec, cold, 2);
++    try std.testing.expectEqualSlices(u32, &.{ 1, 3, 16, 22 }, cuts);
++    const after_tool: prompt.Rendered = .{ .ids = ids[0..17], .history_len = 16, .message_starts = &.{ 4, 14 }, .no_suffix = true };
++    try std.testing.expectEqualSlices(u32, cuts[0..3], try plan.stable(a, spec, after_tool, 2));
++
++    // A suffix, missing closing token, or a proven message start keeps the corresponding headers.
++    try std.testing.expectEqualSlices(u32, &.{ 4, 7, 10, 17 }, try plan.assistants(a, .{ .ids = &ids }));
++    try std.testing.expectEqualSlices(u32, &.{ 4, 7, 10 }, try plan.assistants(a, .{ .ids = ids[0..13], .no_suffix = true }));
++    try std.testing.expectEqualSlices(u32, &.{ 4, 7, 17 }, try plan.assistants(a, .{ .ids = &ids, .message_starts = &.{7}, .no_suffix = true }));
++}
++
+ test "a harness cut joins the starts, nearer ones go" {
+     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+     defer arena.deinit();
+diff --git a/zig/src/server/inkling2_chat_test.zig b/zig/src/server/inkling2_chat_test.zig
+index 80a5636b5..b29600d17 100644
+--- a/zig/src/server/inkling2_chat_test.zig
++++ b/zig/src/server/inkling2_chat_test.zig
+@@ -90,6 +90,34 @@ pub const Script = struct {
+     }
+ };
+ 
++test "turn starts: the Inkling 2 release template has one cut for a reply's thinking and text blocks" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var files = try Fixture.init(a, "release");
++    defer files.deinit();
++    var problem: []const u8 = "";
++    const text = (try HfText.load(a, t.io, files.path, null, a, &problem)).text();
++    var script: Script = .{ .a = a, .reply = &.{}, .stride = 1 };
++    const srv = try Server.init(a, t.io, script.engine(), text, .{ .served_name = "m", .model_ids = &.{"m"} }, null);
++    defer srv.deinit();
++    const p = try @import("chunk_plan.zig").markers(srv, a, 4096);
++    try t.expectEqual(text.tokenId("<|content_model_end_sampling|>"), p.assistant_end);
++
++    const messages = (try json.parse(a,
++        \\[ {"role":"user","content":"Hello"},
++        \\  {"role":"assistant","reasoning_content":"I should answer politely.","content":"Hello!"},
++        \\  {"role":"user","content":"How are you?"} ]
++    )).ok.array;
++    const prompt = @import("prompt.zig");
++    var cx: @import("errors.zig").Cx = .{ .a = a };
++    const first = try prompt.prepare(srv, &cx, .{ .messages = .{ .array = messages[0..1] }, .fields = .null }, true, null);
++    const second = try prompt.prepare(srv, &cx, .{ .messages = .{ .array = messages }, .fields = .null }, true, null);
++    const spec: api.prompt_cache.stable_cuts.Spec = .{ .step = 4096 };
++    try t.expectEqualSlices(u32, &.{@intCast(first.history_len)}, try p.stable(a, spec, first, 0));
++    try t.expectEqualSlices(u32, &.{ @intCast(first.history_len), @intCast(second.history_len) }, try p.stable(a, spec, second, 0));
++}
++
+ /// The route's whole reply or its stream's events, as JSON text.
+ const Got = struct {
+     a: std.mem.Allocator,
+diff --git a/zig/src/server/prompt.zig b/zig/src/server/prompt.zig
+index 346ac0c55..af866a385 100644
+--- a/zig/src/server/prompt.zig
++++ b/zig/src/server/prompt.zig
+@@ -13,7 +13,7 @@ const Value = json.Value;
+ const Cx = errors.Cx;
+ 
+ /// With image input, `ids` holds each image's tokens, `images` the images and `cache_key` the prompt the cache matches.
+-pub const Rendered = struct { ids: []const u32, history_len: usize = 0, rewind_len: usize = 0, user_end: usize = 0, images: []const api.Image = &.{}, audios: []const api.Audio = &.{}, cache_key: []const u32 = &.{}, frames: []const ?api.Size = &.{}, message_starts: []const u32 = &.{} };
++pub const Rendered = struct { ids: []const u32, history_len: usize = 0, rewind_len: usize = 0, user_end: usize = 0, images: []const api.Image = &.{}, audios: []const api.Audio = &.{}, cache_key: []const u32 = &.{}, frames: []const ?api.Size = &.{}, message_starts: []const u32 = &.{}, no_suffix: bool = false };
+ 
+ /// Where lessons decide to act on a reply: the row before the generation prompt's `<think>`, else before its last.
+ pub fn decideOf(srv: *const Server, ids: []const u32) u32 {
+@@ -174,15 +174,16 @@ pub fn prepare(srv: *Server, cx: *Cx, input: chat.Input, thinking: bool, effort:
+     const history = try renderIds(srv, cx, input.messages, input.shownTools(), thinking, effort, false);
+     var history_len: usize = 0;
+     if (history.len > 0 and history.len < prompt.len and std.mem.eql(u32, prompt[0..history.len], history)) history_len = history.len;
+-    if (history_len == 0 and prompt.len > 1 and std.mem.eql(u32, history, prompt)) history_len = prompt.len - 1; // a template with no generation suffix
++    const no_suffix = history_len == 0 and prompt.len > 1 and std.mem.eql(u32, history, prompt); // the next turn's reply starts where this prompt ends
++    if (no_suffix) history_len = prompt.len - 1; // a template with no generation suffix
+     if (history_len > 0) history_len = continuedLen(srv, cx, input.messages, input.shownTools(), thinking, effort, history, history_len);
+     // --vision: placeholders expanded to image tokens before the window, chunks and cache see it; no rewind kept
+-    if (try images.expandWith(srv.info.vision, if (srv.config.vision_urls) images.Fetch.network(srv.io) else null, srv.text, cx, input.messages, prompt, history_len, input.image_bytes)) |x| return .{ .ids = x.ids, .history_len = x.history_len, .images = x.images, .cache_key = x.cache_key, .frames = x.frames };
++    if (try images.expandWith(srv.info.vision, if (srv.config.vision_urls) images.Fetch.network(srv.io) else null, srv.text, cx, input.messages, prompt, history_len, input.image_bytes)) |x| return .{ .ids = x.ids, .history_len = x.history_len, .images = x.images, .cache_key = x.cache_key, .frames = x.frames, .no_suffix = no_suffix };
+     // audio input: the rendered prompt with each clip's rows (audio.zig)
+-    if (try audio.expand(srv.info.audio, cx, input.messages, prompt, history_len)) |x| return .{ .ids = x.ids, .history_len = x.history_len, .audios = x.audios, .cache_key = x.cache_key };
++    if (try audio.expand(srv.info.audio, cx, input.messages, prompt, history_len)) |x| return .{ .ids = x.ids, .history_len = x.history_len, .audios = x.audios, .cache_key = x.cache_key, .no_suffix = no_suffix };
+     const count = if (input.messages == .array) input.messages.array.len else 0;
+     const rewind_len = if (srv.info.prompt_cache) rewindLen(srv, cx, input.messages, count, input.tools, prompt, thinking, effort) else 0; // one more render
+-    return .{ .ids = prompt, .history_len = history_len, .rewind_len = rewind_len, .user_end = userEnd(input.messages, history_len), .message_starts = message_starts };
++    return .{ .ids = prompt, .history_len = history_len, .rewind_len = rewind_len, .user_end = userEnd(input.messages, history_len), .message_starts = message_starts, .no_suffix = no_suffix };
+ }
+ 
+ /// The history's prefix the next turn repeats (a template may close a tool reply's turn only when nothing follows).
+@@ -243,6 +244,12 @@ pub fn rewindLen(srv: *Server, cx: *Cx, messages: Value, real_count: usize, tool
+ 
+ /// A reusable system prefix, found with a probe in place of the first user message; zero below 512 tokens.
+ pub fn systemPrefixLen(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, prompt_ids: []const u32, thinking: bool, effort: ?[]const u8) usize {
++    const shared = firstUserText(srv, cx, messages, tools, prompt_ids, thinking, effort);
++    return if (shared >= 512) shared else 0;
++}
++
++/// Where the first user message's text starts: the prompt and a probe in its place agree to it (0: no user message).
++pub fn firstUserText(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, prompt_ids: []const u32, thinking: bool, effort: ?[]const u8) usize {
+     if (messages != .array) return 0;
+     const first_user = for (messages.array, 0..) |m, i| {
+         const role = m.get("role") orelse continue;
+@@ -258,7 +265,7 @@ pub fn systemPrefixLen(srv: *Server, cx: *Cx, messages: Value, tools: []const Va
+     const other = renderIds(srv, &scratch, .{ .array = probe }, tools, thinking, effort, true) catch return 0;
+     var shared: usize = 0;
+     while (shared < @min(prompt_ids.len, other.len) and prompt_ids[shared] == other[shared]) shared += 1;
+-    return if (shared >= 512) shared else 0;
++    return shared;
+ }
+ 
+ /// A closing suffix represents the template's off mode only when no request range wrote it.
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index af9142bf7..136d34a61 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -195,6 +195,7 @@ pub const Server = struct {
+             srv.chunks.min_chunk = srv.info.prefill_min_chunk;
+             var step: [32]u8 = undefined;
+             log.line("prompt chunks of up to {s} tokens, cut at replies {d}+ tokens apart", .{ live.commas(&step, srv.info.prefill_step), srv.chunks.min_chunk });
++            if (srv.info.prefill_plan) |plan| log.line("prompt cuts from each request alone: before the first user text, at every reply header{s}, at other message starts {d}+ tokens on and at the history's end, {d}-token passes between", .{ if (srv.chunks.assistant.len > 0) "" else " (none found: at every message start)", plan.near, plan.step });
+         }
+         return srv;
+     }

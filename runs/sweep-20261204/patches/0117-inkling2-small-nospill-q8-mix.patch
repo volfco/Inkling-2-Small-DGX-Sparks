@@ -1,0 +1,82 @@
+From 7b0f2fb90e07819e2c0ebdf9f79d783c2f6dd5fb Mon Sep 17 00:00:00 2001
+From: worker <worker@localhost>
+Date: Sat, 5 Dec 2026 21:59:11 -0800
+Subject: [PATCH 1/2] inkling2: mix_cl_c4608's sources and normalizers at
+ compile-time indices
+
+tf_ink2_mix_cl_c4608 indexes MixArgs's a.blocks[j] and a.norm[q] with runtime indices. Selecting the
+same pointers with constant indices (LDC and a predicated SEL) drops the kernel from 93 to 53
+registers, so two CTAs of the cluster fit an SM instead of one. The loads, sums, cluster trees and
+outputs are the same values in the same order: bit-exact.
+---
+ zig/kernels/cuda/inkling2/ops.cu | 41 ++++++++++++++++++++++----------
+ 1 file changed, 29 insertions(+), 12 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index cae74630d..b355dfe0d 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -1314,17 +1314,28 @@ extern "C" __global__ void TF_INK2_MIX_CL_DIMS __launch_bounds__(kMixClT) tf_ink
+     const int C = a.C, n = a.n_blocks + 1, nq = a.nq, tid = threadIdx.x;
+     const int t = static_cast<int>(cl.block_rank()) * kMixClT + tid, w = t >> 5;
+     constexpr int K = 9;  // C = 4608: every thread's nine columns t + 512 k
+-    for (int j = 0; j < n; ++j)
++    // The sources and normalizers at compile-time indices (kMaxBlocks and kMaxQueries are the arrays' bounds), the same
++    // loads in the same order: ptxas then holds the whole launch in 53 registers against 93, so two CTAs of the cluster
++    // fit an SM instead of one (GB10: 512 threads, 34.4 KB shared, 64 K registers).
++    const size_t at = row * C + t;
+ #pragma unroll
+-        for (int k = 0; k < K; ++k) {
+-            const size_t at = row * C + t + k * 512;
+-            sx[j][k][tid] = j < a.n_blocks ? bf(a.blocks[j][at])
+-                            : a.partial_bf16 ? bf(static_cast<const uint16_t*>(a.partial)[at])
+-                                             : static_cast<const float*>(a.partial)[at];
+-        }
+-    for (int q = 0; q < nq; ++q)
++    for (int j = 0; j < kMaxBlocks; ++j) {
++        if (j >= a.n_blocks) continue;
++        const uint16_t* src = a.blocks[j];
+ #pragma unroll
+-        for (int k = 0; k < K; ++k) sq[q][k][tid] = a.query[static_cast<size_t>(q) * C + t + k * 512];
++        for (int k = 0; k < K; ++k) sx[j][k][tid] = bf(src[at + k * 512]);
++    }
++#pragma unroll
++    for (int k = 0; k < K; ++k)
++        sx[a.n_blocks][k][tid] = a.partial_bf16 ? bf(static_cast<const uint16_t*>(a.partial)[at + k * 512])
++                                                : static_cast<const float*>(a.partial)[at + k * 512];
++#pragma unroll
++    for (int q = 0; q < kMaxQueries; ++q) {
++        if (q >= nq) continue;
++        const float* src = a.query + static_cast<size_t>(q) * C + t;
++#pragma unroll
++        for (int k = 0; k < K; ++k) sq[q][k][tid] = src[k * 512];
++    }
+     cl.barrier_wait();
+     for (int j = 0; j < n; ++j) {  // each thread's own shared columns: no barrier before reading them
+         float ss = 0.0f;
+@@ -1377,13 +1388,19 @@ extern "C" __global__ void TF_INK2_MIX_CL_DIMS __launch_bounds__(kMixClT) tf_ink
+         clusterPut(s, p_s[q], cl, w);
+     }
+     cl.sync();
+-    for (int q = 0; q < nq; ++q) {
+-        const float r = rsqrtf(clusterTotal(p_s[q]) / C + a.eps);
++    float r[kMaxQueries] = {0.0f, 0.0f, 0.0f};
++#pragma unroll
++    for (int q = 0; q < kMaxQueries; ++q)
++        if (q < nq) r[q] = rsqrtf(clusterTotal(p_s[q]) / C + a.eps);
++#pragma unroll
++    for (int q = 0; q < kMaxQueries; ++q) {
++        if (q >= nq) continue;
++        const uint16_t* nw = a.norm[q];
+         uint16_t* o = a.out + (static_cast<size_t>(q) * a.rows + row) * C;
+ #pragma unroll
+         for (int k = 0; k < K; ++k) {
+             const int c = t + k * 512;
+-            o[c] = tobf(bf(a.norm[q][c]) * (sq[q][k][tid] * r));
++            o[c] = tobf(bf(nw[c]) * (sq[q][k][tid] * r[q]));
+         }
+     }
+ #endif
+-- 
+2.56.1
+

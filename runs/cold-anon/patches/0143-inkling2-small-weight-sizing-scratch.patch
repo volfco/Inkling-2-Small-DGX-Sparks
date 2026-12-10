@@ -1,0 +1,46 @@
+# 0143 (production): count checkpoint weight bytes in a scratch arena, unmapped after the count.
+# Base: 6da92592d + repo patches 0121, 0129, 0133, 0139 (image-build numeric order puts 0143 last).
+# Production-only extract of the weights() hunk from the 0141 cold-anon investigation patch: no env
+# flag, no cold-anon log lines. Weight sizing parses the safetensors index and (rank 0) every shard
+# header into JSON trees in the process arena, which never unmaps; counting in a page_allocator
+# scratch arena deinit'ed on return frees ~807 MiB (rank 0) / ~131 MiB (rank 1) per cold1 boot
+# (runs/sweep-20261204/out-b121/COLD-ANON.md, "Measured: cold1"). Every sizing hook returns only
+# integers, so nothing outlives the scratch; problem strings stay in the process arena.
+diff --git a/zig/src/native/cuda_family_memory.zig b/zig/src/native/cuda_family_memory.zig
+index d6e0ecf1a..ea5019d64 100644
+--- a/zig/src/native/cuda_family_memory.zig
++++ b/zig/src/native/cuda_family_memory.zig
+@@ -56,23 +56,28 @@ pub fn poolForCached(comptime windows: bool, comptime Host: type, a: Allocator,
+ 
+ /// `F`'s weight bytes on this rank: tensors or files, a split's share, a tower beside; null if tensors are unreadable.
+ pub fn weights(comptime F: type, a: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?u64 {
++    // The counts parse the index and, for a tower, every shard header into JSON trees (~0.75 GiB on Inkling 2 Small's
++    // rank 0). `a` is the process arena, which never returns pages: count in scratch unmapped here, problems in `a`.
++    var scratch_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
++    defer scratch_arena.deinit();
++    const s = scratch_arena.allocator();
+     // a family that counts some formats by tensor (`textWeightBytes`, null for the rest) before the files
+-    const counted: ?u64 = if (@hasDecl(F, "textWeightBytes")) F.textWeightBytes(a, io, o.dir) catch |err| {
++    const counted: ?u64 = if (@hasDecl(F, "textWeightBytes")) F.textWeightBytes(s, io, o.dir) catch |err| {
+         problem.* = try std.fmt.allocPrint(a, "cannot read checkpoint tensor sizes ({s})", .{@errorName(err)});
+         return null;
+     } else null;
+-    const whole = if (counted) |t| t else if (@hasDecl(F, "tensorWeightBytes")) F.tensorWeightBytes(a, io, o.dir, o.vision != null) catch |err| {
++    const whole = if (counted) |t| t else if (@hasDecl(F, "tensorWeightBytes")) F.tensorWeightBytes(s, io, o.dir, o.vision != null) catch |err| {
+         problem.* = try std.fmt.allocPrint(a, "cannot read checkpoint tensor sizes ({s})", .{@errorName(err)});
+         return null;
+-    } else budget.weightBytes(a, io, o.dir) catch |err| {
++    } else budget.weightBytes(s, io, o.dir) catch |err| {
+         problem.* = try std.fmt.allocPrint(a, "cannot estimate checkpoint weight files ({s}); refusing CUDA admission", .{@errorName(err)});
+         return null;
+     };
+-    const text = if (@hasDecl(F, "placementWeightBytes")) try F.placementWeightBytes(a, io, o.dir, o.tp, o.rank, o.drafts) else if (@hasDecl(F, "weightShare")) share(F, a, io, o.dir, whole, o.drafts, o.rank, o.tp) catch |err| {
++    const text = if (@hasDecl(F, "placementWeightBytes")) try F.placementWeightBytes(s, io, o.dir, o.tp, o.rank, o.drafts) else if (@hasDecl(F, "weightShare")) share(F, s, io, o.dir, whole, o.drafts, o.rank, o.tp) catch |err| {
+         problem.* = (if (@hasDecl(F, "explains_open")) F.explain(null, err) else null) orelse try std.fmt.allocPrint(a, "cannot size this rank's weights ({s})", .{@errorName(err)});
+         return null;
+     } else whole;
+-    return text + try @import("cuda_vision_offer.zig").weightBytes(F, a, io, o);
++    return text + try @import("cuda_vision_offer.zig").weightBytes(F, s, io, o);
+ }
+ 
+ /// `F.weightShare`, plain bytes or an error union (a family whose split settings can be refused).

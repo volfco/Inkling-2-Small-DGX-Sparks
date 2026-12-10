@@ -1,0 +1,329 @@
+From 4b1a6aa870b994f8020835c0e675f88d40ada1d1 Mon Sep 17 00:00:00 2001
+From: colum <git@volf.co>
+Date: Sun, 6 Dec 2026 20:01:56 -0800
+Subject: [PATCH] 0138 inkling2: TF_INKLING2_KEEP_WINDOW keeps only the
+ 1,024-position live window of a prompt checkpoint's sliding rings
+
+The prompt cache copies a whole slot's sliding rings at every mark (kept.zig's copy: 40 layers x K and V x 4 key
+heads x 5,120 ring slots x (64 code + 8 scale) B, 112.5 MiB a state at int4). The ring is sized for a 4,096-row
+pass (0016: ringFor(1024, 4096) = 5,120, no tile straddles the wrap), but a state resumed at `at` reads back only
+the window behind its first row: attention.cu's attnTile, its DB paths and the FA2 sliding prompt kernel all clip
+their loads at `tile_lo = max(0, s.p0 + m0 / group - window + 1)` (`lo[i] = pos - window + 1`), so a pass from `at`
+never reads a position below `at - window + 1`, and no later row reads below its own `pos - window + 1`. Everything
+older is dead in the ring the moment the pass ends.
+
+With TF_INKLING2_KEEP_WINDOW=1 a state copies those positions and no more: every sliding layer's last
+min(at, 1024) positions of K and V codes and scales, each back at the ring slot its position was written at (the
+kernels address position p at slot `p % ring`), then the conv states as before. At a 4,096-row cut that is
+23,592,960 B instead of 117,964,800 B (22.5 MiB, a projected 90 MiB a checkpoint per rank that the cache may spend
+on more states), and `bytes(c, st, at, conv)` is what cache admission is charged (native.snap_bytes passes the
+mark's `at` through), so a budget holds more states.
+
+Restore is bit-exact: a state's buffer holds every position the next pass reads back (in fact one more, since reads
+start at `at - window + 1` and the window is `min(at, window)` positions), they land in the slots they came from, and
+the pass overwrites the rest of the ring before reading it (ring = window + rows - 1, so a pass never wraps onto a
+position its own live window still needs). What is not copied is read by nothing: a window that wrapped past the
+ring's end is copied in two runs (a 1,024-position window at at 6,000 in a 5,120-slot ring: positions 4,976..5,119
+then 0..879) and landed in the same two runs on restore.
+
+Copy layout: one cuMemcpy2DAsync a (layer, K or V, run) a plane (the ring's key-head pitch into a packed window), at
+most 320 calls a save or restore at 40 layers, 2 runs, K and V codes and scales, against the whole rings' 320 1-D
+copies today; the conv states keep their cuMemcpyDtoDAsync. Unset (the default), sizes, copies and bytes are today's:
+the window is the whole ring, one packed run a plane from slot 0.
+
+- kept.zig: TF_INKLING2_KEEP_WINDOW (windowOnly), positions, keptBytes/codeRow/scaleRow, Run/ringRun, plane/runCopy,
+  Store.save/restore pass `at`, `bytes` takes `at`, one log line with a state's bytes and ring positions.
+- engine.zig: Engine.stateBytes(at); native.zig: snap_bytes passes the mark's `at` to it.
+- environment.zig: the flag's rule; environment_test.zig: its valid case.
+- kept.zig tests: the 22.5 MiB window at 40 layers, 4 key heads and 5,120 slots against the whole ring's 112.5 MiB,
+  a short prompt's, and the window's ring runs wrapped and not.
+
+Bit-expectation: bit-exact. The restore reproduces the ring bits at every position the next pass reads, and the read
+set is a function of `at`, `window` and `ring` alone, not of the ring's other contents: every sliding kernel clips
+its loads to the tile's `tile_lo` and stages zeros below it, so an unrestored slot is never read.
+
+Not verified here: no Zig or nvcc on the authoring host, so the sizes are asserted in tests and the copy arithmetic
+reviewed statically, not run. The live check is NOTES-0138.md's bench: short prompts, wraparound, divergent
+continuations from one cut against the full snapshot, bytes copied, save/restore time, evictions, p95 TTFT.
+
+For matched-policy replays, TF_INKLING2_KEEP_WINDOW_FULL_CHARGE=1 bills the full ring while save and restore still use compact buffers.
+
+Benchmark status: NEEDS SPARK RERUN. Rounds A-I used the previous revision.
+---
+ zig/src/families/inkling2/engine.zig  |   6 +-
+ zig/src/families/inkling2/kept.zig    | 134 +++++++++++++++++++++++++++-------
+ zig/src/families/inkling2/native.zig  |   3 +-
+ zig/src/platform/environment.zig      |   2 +
+ zig/src/platform/environment_test.zig |   2 +
+ 5 files changed, 114 insertions(+), 33 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 15f5f1d6d..b77b8c3a8 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -790,9 +790,9 @@ pub const Engine = struct {
+         try e.gathered();
+     }
+ 
+-    /// Bytes a kept state takes on this rank: the slot's sliding rings and conv states (global rows stay in place).
+-    pub fn stateBytes(e: *const Engine) u64 {
+-        return kept.bytes(&e.c, &e.st.?, e.convBytes());
++    /// Bytes a state at `at` takes on this rank: the slot's sliding rings and conv states (global rows stay in place).
++    pub fn stateBytes(e: *const Engine, at: usize) u64 {
++        return kept.bytes(&e.c, &e.st.?, at, e.convBytes());
+     }
+ 
+     /// The bound slot's state at its length kept under `id` (every rank keeps the same id).
+diff --git a/zig/src/families/inkling2/kept.zig b/zig/src/families/inkling2/kept.zig
+index f298178d5..649dbf5c2 100644
+--- a/zig/src/families/inkling2/kept.zig
++++ b/zig/src/families/inkling2/kept.zig
+@@ -3,27 +3,60 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const cfg = @import("shape.zig");
+ const fw = @import("forward.zig");
++const environment = @import("sys").environment;
+ 
+ /// One kept state: the slot whose global rows it needs, where it stands, its copy (null once a pass overwrote it).
+ const Snap = struct { slot: usize, at: usize, buf: ?cuda.DeviceBuffer };
+ 
+-/// Bytes a state takes on this rank: every sliding layer's K and V ring of one slot, then its conv states.
+-pub fn bytes(c: *const cfg.Config, st: *const fw.State, conv: usize) u64 {
++/// TF_INKLING2_KEEP_WINDOW: a state copies the ring positions the next pass reads back and no more.
++fn windowOnly() bool {
++    return environment.read(bool, "TF_INKLING2_KEEP_WINDOW", false) catch false;
++}
++
++/// Ring positions a state at `at` copies: the window the next pass reads (a row at `pos` reads `pos - window + 1`
++/// on, so the window behind the state's first row is all of it), or the whole ring the pass wrote.
++fn positions(c: *const cfg.Config, st: *const fw.State, at: usize) usize {
++    return if (windowOnly()) @min(at, @as(usize, c.window)) else st.ring[0];
++}
++
++/// Bytes a state at `at` takes on this rank: every sliding layer's K and V ring positions of one slot, then its conv
++/// states.
++pub fn bytes(c: *const cfg.Config, st: *const fw.State, at: usize, conv: usize) u64 {
++    const full_charge = environment.read(bool, "TF_INKLING2_KEEP_WINDOW_FULL_CHARGE", false) catch false;
++    return keptBytes(c, st, if (full_charge) st.ring[0] else positions(c, st, at), conv);
++}
++
++fn keptBytes(c: *const cfg.Config, st: *const fw.State, n: usize, conv: usize) u64 {
+     var total: u64 = conv;
+     for (0..c.layers) |i| {
+-        if (c.layer[i] == .sliding) total += 2 * (ringBytes(c, st) + scaleBytes(st));
++        if (c.layer[i] == .sliding) total += 2 * n * st.kv * (codeRow(c, st) + scaleRow(st));
+     }
+     return total;
+ }
+ 
+-fn ringBytes(c: *const cfg.Config, st: *const fw.State) usize {
+-    if (st.kv4) return st.kv * st.ring[0] * c.head_dim / 2;
+-    return st.kv * st.ring[0] * c.head_dim * @as(usize, if (st.kv8) 1 else 2);
++/// Bytes of one (key head, position) row of codes: int4's 64 code bytes, fp8's 128, bf16's 256.
++fn codeRow(c: *const cfg.Config, st: *const fw.State) usize {
++    if (st.kv4) return c.head_dim / 2;
++    return c.head_dim * @as(usize, if (st.kv8) 1 else 2);
++}
++
++/// Bytes of the same row's scales: an int4 fp16 scale a 32-dim group, fp8's one fp32 scale, bf16's none.
++fn scaleRow(st: *const fw.State) usize {
++    if (st.kv4) return @import("kernels.zig").scale4_bytes;
++    return if (st.kv8) 4 else 0;
+ }
+ 
+-fn scaleBytes(st: *const fw.State) usize {
+-    if (st.kv4) return st.kv * st.ring[0] * @import("kernels.zig").scale4_bytes;
+-    return if (st.kv8) st.kv * st.ring[0] * 4 else 0;
++/// A kept window in a layer's ring: `count` positions from slot `first` on, then `rest` from slot 0 (the window that
++/// wrapped past the ring's end).
++const Run = struct { first: usize, count: usize, rest: usize };
++
++/// Where a state at `at`'s `n` kept positions sit in a ring: the kernels read and write position `p` at slot
++/// `p % ring` (attention.cu's `kt % ring`, `pos % ring`), so the window goes back to those slots, wrapped or not.
++/// The whole ring is every slot as it lies, one run from slot 0.
++fn ringRun(ring: usize, at: usize, n: usize) Run {
++    const first = if (n >= ring) 0 else (at -| n) % ring;
++    const count = @min(n, ring - first);
++    return .{ .first = first, .count = count, .rest = n - count };
+ }
+ 
+ /// States by id (the same ids on every rank); each names the slot that holds its global rows.
+@@ -40,10 +73,11 @@ pub const Store = struct {
+     /// The slot's state at `at` copied under `id`.
+     pub fn save(s: *Store, d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *const fw.State, slot: usize, id: u64, at: usize, conv: usize) !void {
+         if (s.map.contains(id)) return error.BadKeep;
+-        var buf = try cuda.DeviceBuffer.alloc(d, bytes(c, st, conv));
++        var buf = try cuda.DeviceBuffer.alloc(d, keptBytes(c, st, positions(c, st, at), conv));
+         errdefer buf.free();
+-        try copy(d, stream, c, st, slot, buf.ptr, true);
++        try copy(d, stream, c, st, slot, buf.ptr, at, true);
+         try stream.synchronize();
++        if (windowOnly()) std.log.info("inkling2: kept state {d} at {d}: {d} bytes, {d} of {d} ring positions", .{ id, at, buf.len, positions(c, st, at), st.ring[0] });
+         try s.map.put(s.gpa, id, .{ .slot = slot, .at = at, .buf = buf });
+     }
+ 
+@@ -52,7 +86,7 @@ pub const Store = struct {
+         const x = s.map.get(id) orelse return error.SnapshotStale;
+         const buf = x.buf orelse return error.SnapshotStale;
+         if (x.slot != slot) return error.SnapshotElsewhere;
+-        try copy(d, stream, c, st, slot, buf.ptr, false);
++        try copy(d, stream, c, st, slot, buf.ptr, x.at, false);
+         st.pos[slot] = x.at;
+     }
+ 
+@@ -95,34 +129,50 @@ pub const Store = struct {
+     }
+ };
+ 
+-/// The slot's rings and conv states to (out) or from `buf`, layer after layer.
+-fn copy(d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *const fw.State, slot: usize, buf: u64, out: bool) !void {
+-    const rb = ringBytes(c, st);
+-    const sb = scaleBytes(st);
++/// The slot's rings and conv states to (out) or from `buf`, layer after layer: each plane's `n` kept positions
++/// back to back, then the conv states.
++fn copy(d: *const cuda.Driver, stream: cuda.Stream, c: *const cfg.Config, st: *const fw.State, slot: usize, buf: u64, at: usize, out: bool) !void {
++    const ring = st.ring[0];
++    const n = positions(c, st, at);
++    const run = ringRun(ring, at, n);
++    const crow = codeRow(c, st);
++    const srow = scaleRow(st);
+     var off: u64 = 0;
+     for (0..c.layers) |i| {
+         if (c.layer[i] != .sliding) continue;
+         for ([_]u64{ st.kc[i], st.vc[i] }) |base| {
+-            const src = base + slot * rb;
+-            try move(d, stream, if (out) buf + off else src, if (out) src else buf + off, rb);
+-            off += rb;
++            try plane(d, stream, base + slot * st.kv * ring * crow, buf + off, ring, crow, st.kv, run, out);
++            off += n * st.kv * crow;
+         }
+-        if (st.kv8 or st.kv4) {
++        if (srow > 0) {
+             for ([_]u64{ st.ks[i], st.vs[i] }) |base| {
+-                const src = base + slot * sb;
+-                try move(d, stream, if (out) buf + off else src, if (out) src else buf + off, sb);
+-                off += sb;
++                try plane(d, stream, base + slot * st.kv * ring * srow, buf + off, ring, srow, st.kv, run, out);
++                off += n * st.kv * srow;
+             }
+         }
+     }
+     for (st.conv) |cv| for (cv, 0..) |base, j| {
+-        const n = 3 * (if (j < 2) st.kv * c.head_dim else @as(usize, c.hidden)) * 4;
+-        const src = base + slot * n;
+-        try move(d, stream, if (out) buf + off else src, if (out) src else buf + off, n);
+-        off += n;
++        const per = 3 * (if (j < 2) st.kv * c.head_dim else @as(usize, c.hidden)) * 4;
++        const src = base + slot * per;
++        try move(d, stream, if (out) buf + off else src, if (out) src else buf + off, per);
++        off += per;
+     };
+ }
+ 
++/// One plane's kept positions to (out) or from `buf`: `heads` key heads of `row` bytes a position, `ring` positions
++/// a head, the window's run then its wrapped rest.
++fn plane(d: *const cuda.Driver, stream: cuda.Stream, ring_addr: u64, buf: u64, ring: usize, row: usize, heads: usize, run: Run, out: bool) !void {
++    try runCopy(d, stream, ring_addr + run.first * row, ring * row, buf, run.count * row, heads, out);
++    if (run.rest > 0) try runCopy(d, stream, ring_addr, ring * row, buf + run.count * row * heads, run.rest * row, heads, out);
++}
++
++/// `heads` rows of `width` bytes a side, each side's rows its pitch apart: a run of positions packed head after head.
++fn runCopy(d: *const cuda.Driver, stream: cuda.Stream, ring_addr: u64, ring_pitch: usize, buf: u64, width: usize, heads: usize, out: bool) !void {
++    var p: cuda.abi.Memcpy2D = .{ .src = ring_addr, .src_pitch = ring_pitch, .dst = buf, .dst_pitch = width, .width = width, .height = heads };
++    if (!out) p = .{ .src = buf, .src_pitch = width, .dst = ring_addr, .dst_pitch = ring_pitch, .width = width, .height = heads };
++    try d.check(d.api.cuMemcpy2DAsync_v2(&p, stream.handle), "cuMemcpy2DAsync");
++}
++
+ fn move(d: *const cuda.Driver, stream: cuda.Stream, dst: u64, src: u64, n: usize) !void {
+     try d.check(d.api.cuMemcpyDtoDAsync_v2(dst, src, n, stream.handle), "cuMemcpyDtoDAsync");
+ }
+@@ -132,5 +182,33 @@ test "kept: a state at 1M holds 40 sliding layers' rings of a slot, not the glob
+     for (0..c.layers) |i| c.layer[i] = if (i % 6 == 5) .global else .sliding;
+     const st: fw.State = .{ .gpa = std.testing.allocator, .ring = .{ 3072, 1048576 }, .kv = 4 };
+     // 40 layers x K and V x 4 key heads x 3,072 slots x 128 x 2 B = 240 MiB, plus the conv states
+-    try std.testing.expectEqual(@as(u64, 240 << 20) + 7, bytes(&c, &st, 7));
++    try std.testing.expectEqual(@as(u64, 240 << 20) + 7, bytes(&c, &st, 1 << 20, 7));
++}
++
++test "kept: a state's window is its layers' last 1,024 ring positions, 22.5 MiB of int4 codes and scales at 40 layers" {
++    var c: cfg.Config = .{};
++    var sliding: usize = 0;
++    for (0..c.layers) |i| {
++        c.layer[i] = if (i % 6 == 5) .global else .sliding;
++        sliding += @intFromBool(c.layer[i] == .sliding);
++    }
++    try std.testing.expectEqual(@as(usize, 40), sliding);
++    const st: fw.State = .{ .gpa = std.testing.allocator, .ring = .{ 5120, 1048576 }, .kv = 4, .kv4 = true };
++    // 40 layers x K and V x 4 key heads x 1,024 positions x (64 code + 8 scale) B = 22.5 MiB
++    try std.testing.expectEqual(@as(u64, 23_592_960) + 7, keptBytes(&c, &st, 1024, 7));
++    // a short prompt keeps only the positions it has
++    try std.testing.expectEqual(@as(u64, 23_592_960) / 4 + 7, keptBytes(&c, &st, 256, 7));
++    // and the whole ring is what the flag leaves unset: 40 layers x K and V x 4 key heads x 5,120 x (64 + 8) B
++    try std.testing.expectEqual(@as(u64, 40 * 2 * 4 * 5120 * 72) + 7, keptBytes(&c, &st, 5120, 7));
++}
++
++test "kept: a window maps back to the ring slots its positions were written at, wrapped or not" {
++    // 5,120 slots, 1,024-position window: positions 3,072..4,095 of a first pass, then 4,976..5,999 after a wrap
++    try std.testing.expectEqualDeep(Run{ .first = 3072, .count = 1024, .rest = 0 }, ringRun(5120, 4096, 1024));
++    try std.testing.expectEqualDeep(Run{ .first = 4976, .count = 144, .rest = 880 }, ringRun(5120, 6000, 1024));
++    try std.testing.expectEqualDeep(Run{ .first = 0, .count = 1024, .rest = 0 }, ringRun(5120, 1024, 1024));
++    // a short prompt, and the whole ring (the default): every slot from 0, then the rotation past the ring's end
++    try std.testing.expectEqualDeep(Run{ .first = 0, .count = 100, .rest = 0 }, ringRun(5120, 100, 100));
++    try std.testing.expectEqualDeep(Run{ .first = 0, .count = 5120, .rest = 0 }, ringRun(5120, 4096, 5120));
++    try std.testing.expectEqualDeep(Run{ .first = 0, .count = 5120, .rest = 0 }, ringRun(5120, 6000, 5120));
+ }
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index 1a1192473..862145519 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -274,9 +274,8 @@ fn reserveFn(ptr: *anyopaque, streams: u32) anyerror!void {
+ 
+ /// A state kept at `at`: its bytes on this rank (rings and conv states; the global rows stay in their slot).
+ pub fn snap_bytes(ptr: *anyopaque, at: u32) u64 {
+-    _ = at;
+     const own: *Owned = @ptrCast(@alignCast(ptr));
+-    return own.e.stateBytes();
++    return own.e.stateBytes(at);
+ }
+ 
+ /// The prompt pass stands at `at` (a mark at a chunk start): every rank copies the state there under one new id.
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 3413e1c37..371f1ea9b 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -182,6 +182,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_GLM_RANK", .scope = .glm, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
+     .{ .name = "TF_GLM_WORLD", .scope = .glm, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_RANK", .scope = .minimax_m3, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
++    .{ .name = "TF_INKLING2_KEEP_WINDOW_FULL_CHARGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (charge compact snapshots at full-ring size for matched cache-policy comparisons; default 0)" },
+     .{ .name = "TF_INKLING2_RANK", .scope = .inkling2, .kind = .u32, .forms = "a whole rank index, 0..world-1 (unset with TF_INKLING2_WORLD gives one rank)" },
+     .{ .name = "TF_INKLING2_WORLD", .scope = .inkling2, .kind = .u32, .min = 1, .forms = "a whole rank count, 2 or 4 on CUDA (unset with TF_INKLING2_RANK gives one rank)" },
+     .{ .name = "TF_INKLING2_ATTN_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: decode rows read e4m3 row-scaled copies of the q, gate and o projections; unset or blank is 0)" },
+@@ -278,6 +279,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_MXFP8_CACHE_LAYERS", .scope = .inkling2, .kind = .u32, .forms = "a whole layer count from 0 to 4294967295 clamped to the model's layers (TF_INKLING2_MXFP8_CACHE's retained layers, about 30 MiB a rank each; unset or 0 is 8; only the flag turns it off)" },
+     .{ .name = "TF_INKLING2_EXL3_GU_SCHED", .scope = .inkling2, .kind = .u32, .max = 3, .forms = "0 to 3 (1: a tiled prompt experts call's live gate/up items are counted before the gate/up kernel in one log line, with the call's empty tiles and the experts that have 4, 3, 2 or 1 of their 64-member tiles; 2 puts the fullest tiles first and 3 the fullest experts first (an expert's tiles kept together), the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ATTN_WORK", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a global call launches only the attention blocks that hold keys instead of every tile at the call's longest position; the same keys, sums and bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_KEEP_WINDOW", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a kept prompt state copies only the sliding ring positions the next pass reads back, the 1,024-token window behind its first row, each back at the ring slot its position was written at; the state restores to the same bits, and cache admission charges the smaller size; unset or blank is 0, the whole 5,120-slot ring of a 4,096-row pass)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_GRAPHS", .scope = .minimax_m3, .kind = .flag, .forms = "0 or 1 (1 records one-stream decode verify windows as CUDA graphs; default 0)" },
+     .{ .name = "TF_NEMOTRON_RANK", .scope = .nemotron, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 3badc8ece..459515005 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -136,6 +136,7 @@ const valid = [_]Case{
+     .{ .name = "TENSORFOLD_LFM3_KV_PAGES", .raw = "1", .n = 1 },
+     .{ .name = "TF_ROCE_GID_INDEX", .raw = "2147483647", .n = 2147483647 },
+     .{ .name = "TF_MINIMAX_RANK", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_KEEP_WINDOW_FULL_CHARGE", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_RANK", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_WORLD", .raw = "2", .n = 2 },
+     .{ .name = "TF_INKLING2_EXL3_LDG", .raw = "1", .n = 1 },
+@@ -155,6 +156,7 @@ const valid = [_]Case{
+     .{ .name = "TF_INKLING2_MXFP8_CACHE", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_MXFP8_CACHE_LAYERS", .raw = "8", .n = 8 },
+     .{ .name = "TF_INKLING2_EXL3_GU_SCHED", .raw = "2", .n = 2 },
++    .{ .name = "TF_INKLING2_KEEP_WINDOW", .raw = "1", .n = 1 },
+     .{ .name = "TF_NEMOTRON_RANK", .raw = "0", .n = 0 },
+     .{ .name = "TF_NEMOTRON_WORLD", .raw = "4294967295", .n = 4294967295 },
+     .{ .name = "TF_NEMOTRON_WIDE_ROUNDS", .raw = "0", .n = 0 },

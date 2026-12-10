@@ -1,0 +1,414 @@
+Subject: [PATCH] 0141 inkling2: reproducible prompt chunks and live branch prefix lookup
+
+TF_INKLING2_STABLE_PREFILL=1 uses the request plan for cold and resumed calls,
+compares the producer cuts, and skips stale or busy slot-local states. Default off.
+Re-run required on both Sparks.
+
+---
+ zig/src/core/prompt_cache.zig               | 18 ++++++++++-
+ zig/src/core/prompt_cache_index.zig         |  2 +-
+ zig/src/core/prompt_cache_keep.zig          | 15 ++++++----
+ zig/src/core/prompt_cache_lifetime.zig      |  5 ++++
+ zig/src/core/prompt_cache_lifetime_test.zig | 46 +++++++++++++++++++++++++++++
+ zig/src/core/prompt_cuts.zig                |  6 ++++
+ zig/src/core/prompt_rules.zig               |  2 ++
+ zig/src/families/inkling2/engine.zig        | 18 ++++++++++-
+ zig/src/families/inkling2/lanes.zig         | 11 ++++++-
+ zig/src/families/inkling2/native.zig        | 22 ++++++++++++++
+ zig/src/native/cuda.zig                     |  3 +-
+ zig/src/platform/environment.zig            |  1 +
+ zig/src/platform/environment_test.zig       |  1 +
+ 13 files changed, 140 insertions(+), 10 deletions(-)
+
+diff --git a/zig/src/core/prompt_cache.zig b/zig/src/core/prompt_cache.zig
+index c2aa44b0a..c8ee3154f 100644
+--- a/zig/src/core/prompt_cache.zig
++++ b/zig/src/core/prompt_cache.zig
+@@ -81,6 +81,8 @@ pub const Rules = @import("prompt_rules.zig").Rules;
+ pub const Eviction = @import("prompt_cache_decay.zig").Policy;
+ 
+ pub const Entry = struct {
++    chunk_starts: []const u32 = &.{}, // owned copy of the producer's explicit starts before at
++
+     image_frame: u32 = 0, // the family frame can affect text rows before the first image
+     image_noted: bool = false, // this conversation prefix already named its image-only RAM retention
+     images: []images.Identity = &.{}, // exact image identities through the keyed prefix, including lookahead
+@@ -114,6 +116,10 @@ pub const Plan = struct { from: u32 = 0, marks: []const u32 = &.{}, miss: ?@impo
+ /// The borrowed entry a backend restores; the caller must report resumed or release it, even on cancellation.
+ pub const Lookup = struct { entry: ?*Entry = null, marks: []const u32 = &.{}, miss: ?@import("prompt_cache_miss.zig").Miss = null };
+ pub const Store = struct {
++    pub const Availability = enum { ready, busy, stale };
++    // Slot-local families can lose the backing KV rows before the cache evicts their snapshot handle.
++    availability: ?*const fn (*anyopaque, Saved) Availability = null,
++
+     image_frame: u32 = 0,
+     ring: @import("prompt_cache_miss.zig").Ring = .{}, // recently removed or refused states, a fixed 3 KiB
+     miss_counts: [@import("engine_status.zig").Status.PromptCache.miss_reason_names.len]u64 = @splat(0),
+@@ -150,6 +156,14 @@ pub const Store = struct {
+     pub const lookupUserFrame = images.lookupUserFrame;
+     pub const keepBornFrame = images.keepBornFrame;
+ 
++    pub fn sameChunks(s: *const Store, e: *const Entry, starts: []const u32) bool {
++        return !s.rules.match_chunk_starts or std.mem.eql(u32, e.chunk_starts, cuts.before(starts, e.at));
++    }
++
++    pub fn available(s: *const Store, e: *const Entry) Availability {
++        return if (s.availability) |check| check(s.family.ptr, e.saved) else .ready;
++    }
++
+     pub fn init(gpa: Allocator, family: Snapshots, rules: Rules, budget: u64) Store {
+         return .{ .gpa = gpa, .family = family, .rules = rules, .budget = budget, .eviction = @import("prompt_cache_decay.zig").fromEnv() };
+     }
+@@ -168,6 +182,7 @@ pub const Store = struct {
+         if (s.disk) |r| rows.write.dropped(r, e);
+         s.family.vtable.drop(s.family.ptr, e.saved);
+         s.gpa.free(if (e.own.len > 0) e.own else e.tokens);
++        s.gpa.free(e.chunk_starts);
+         s.gpa.free(e.decode_spans);
+         s.gpa.free(e.images);
+         if (e.own.len == 0 or e.last.ptr != e.own.ptr) s.gpa.free(e.last);
+@@ -206,7 +221,7 @@ pub const Store = struct {
+     /// The live entry `serial` names, borrowed again; null when it has been evicted or expired since.
+     pub fn reborrow(s: *Store, serial: u64) ?*Entry {
+         if (serial == 0) return null; // no entry the index holds has it: an unnumbered one is never lent
+-        for (s.entries.items) |e| if (e.serial == serial and !e.expired) {
++        for (s.entries.items) |e| if (e.serial == serial and !e.expired and s.available(e) == .ready) {
+             e.borrowers += 1;
+             return e;
+         };
+@@ -258,6 +273,7 @@ pub const Store = struct {
+         for (s.entries.items) |e| {
+             if (e.expired or e.salt != s.salt or e.at > at or at - e.at >= s.rules.min_gap or e.tokens.len > prompt.len or !s.usable(e.at, starts)) continue;
+             if (!std.mem.eql(u32, prompt[0..e.tokens.len], e.tokens) or !modes.equal(e.decode_spans, spans, e.at) or !images.matches(s, e)) continue;
++            if (!s.sameChunks(e, starts) or s.available(e) != .ready) continue;
+             if (best == null or e.at > best.?) best = e.at;
+         }
+         return best;
+diff --git a/zig/src/core/prompt_cache_index.zig b/zig/src/core/prompt_cache_index.zig
+index b568589e4..94ff25c41 100644
+--- a/zig/src/core/prompt_cache_index.zig
++++ b/zig/src/core/prompt_cache_index.zig
+@@ -11,7 +11,7 @@ pub fn find(s: *pc.Store, prompt: []const u32, starts: []const u32, spans: []con
+         const n = e.tokens.len;
+         if (prompt[n - 1] != e.tokens[n - 1] or !std.mem.eql(u32, prompt[0..n], e.tokens)) continue;
+         if (!modes.equal(e.decode_spans, spans, e.at) or !@import("cache_images.zig").matches(s, e)) continue;
+-        return e;
++        if (s.sameChunks(e, starts) and s.available(e) == .ready) return e;
+     }
+     return null;
+ }
+diff --git a/zig/src/core/prompt_cache_keep.zig b/zig/src/core/prompt_cache_keep.zig
+index 52aaf3f49..5c625f4a3 100644
+--- a/zig/src/core/prompt_cache_keep.zig
++++ b/zig/src/core/prompt_cache_keep.zig
+@@ -19,7 +19,7 @@ pub fn keepBorn(s: *Store, prompt: []const u32, born: u32, at: u32, owner: ?*any
+     if (at == 0 or n > prompt.len or s.hold) return false;
+     s.clock += 1;
+     const shared = std.mem.indexOfScalar(u64, s.shared_keys.items, sharedKey(prompt[0..n])) != null;
+-    for (s.entries.items) |e| if (!e.expired and e.salt == s.salt and e.at == at and std.mem.eql(u32, e.tokens, prompt[0..n]) and modes.equal(e.decode_spans, spans, at) and images.matches(s, e)) {
++    for (s.entries.items) |e| if (!e.expired and e.salt == s.salt and e.at == at and std.mem.eql(u32, e.tokens, prompt[0..n]) and modes.equal(e.decode_spans, spans, at) and images.matches(s, e) and s.sameChunks(e, starts)) {
+         e.used = e.seen.touch(s.clock); // the same state again: no copy
+         e.shared = e.shared or shared;
+         @import("prompt_cache_decay.zig").kept(s, e, prompt);
+@@ -32,8 +32,13 @@ pub fn keepBorn(s: *Store, prompt: []const u32, born: u32, at: u32, owner: ?*any
+     var owns_images = true;
+     defer if (owns_images) s.gpa.free(image_ids);
+     const decoded = modes.prefix(s.gpa, spans, at) catch |err| return s.fail(at, err);
+-    var owns_decoded = true;
+-    defer if (owns_decoded) s.gpa.free(decoded);
++    var owns_metadata = true;
++    defer if (owns_metadata) s.gpa.free(decoded);
++    const chunk_starts = if (s.rules.match_chunk_starts)
++        s.gpa.dupe(u32, @import("prompt_cuts.zig").before(starts, at)) catch |err| return s.fail(at, err)
++    else
++        &.{};
++    defer if (owns_metadata) s.gpa.free(chunk_starts);
+     const bytes = s.family.vtable.bytes(s.family.ptr, at);
+     if (bytes > s.budget or s.most == 0) {
+         s.counts.refused += 1;
+@@ -86,8 +91,8 @@ pub fn keepBorn(s: *Store, prompt: []const u32, born: u32, at: u32, owner: ?*any
+         return s.fail(at, err);
+     };
+     const charged = if (s.family.vtable.charged) |f| f(s.family.ptr, saved) else bytes;
+-    e.* = .{ .salt = s.salt, .image_noted = image_noted, .tokens = last[0..n], .images = image_ids, .image_frame = s.image_frame, .decode_spans = decoded, .at = at, .saved = saved, .bytes = charged, .born = born, .used = s.clock, .seen = .of(s, last[0..n], decoded, starts, at), .last = last, .shared = shared, .rewind = at == s.active_rewind_at and sharedKey(last[0..n]) == s.active_rewind_key, .intermediate = @import("prompt_intermediate.zig").is(s.rules, prompt.len, at), .own = last };
+-    owns_decoded = false;
++    e.* = .{ .chunk_starts = chunk_starts, .salt = s.salt, .image_noted = image_noted, .tokens = last[0..n], .images = image_ids, .image_frame = s.image_frame, .decode_spans = decoded, .at = at, .saved = saved, .bytes = charged, .born = born, .used = s.clock, .seen = .of(s, last[0..n], decoded, starts, at), .last = last, .shared = shared, .rewind = at == s.active_rewind_at and sharedKey(last[0..n]) == s.active_rewind_key, .intermediate = @import("prompt_intermediate.zig").is(s.rules, prompt.len, at), .own = last };
++    owns_metadata = false;
+     owns_images = false;
+     index.add(s, e) catch {
+         s.free(e);
+diff --git a/zig/src/core/prompt_cache_lifetime.zig b/zig/src/core/prompt_cache_lifetime.zig
+index 6e9fb2190..bab2b5c59 100644
+--- a/zig/src/core/prompt_cache_lifetime.zig
++++ b/zig/src/core/prompt_cache_lifetime.zig
+@@ -17,6 +17,11 @@ pub fn collect(s: *pc.Store) void {
+     var i: usize = 0;
+     while (i < s.entries.items.len) {
+         const e = s.entries.items[i];
++        if (!e.expired and s.availability != null and s.available(e) == .stale) {
++            e.expired = true;
++            e.removed_as = .expired;
++            s.counts.evicted += 1;
++        }
+         if (e.expired and e.borrowers == 0) s.remove(i) else i += 1;
+     }
+ }
+diff --git a/zig/src/core/prompt_cache_lifetime_test.zig b/zig/src/core/prompt_cache_lifetime_test.zig
+index cc110ddef..e02c2ca02 100644
+--- a/zig/src/core/prompt_cache_lifetime_test.zig
++++ b/zig/src/core/prompt_cache_lifetime_test.zig
+@@ -159,3 +159,49 @@ test "an expired state reaches the eviction-only disk store before RAM releases
+     try std.testing.expectEqual(@as(usize, 0), x.s.entries.items.len);
+     try std.testing.expectEqual(@as(usize, 1), x.r.states.items.len);
+ }
++
++test "a busy or stale descendant leaves its live branch prefix available" {
++    var arena: std.heap.ArenaAllocator = .init(a);
++    defer arena.deinit();
++    var f: Fake = .{ .gpa = a };
++    var s = pc.Store.init(a, f.snapshots(), .{ .min_prompt = 0 }, 1000);
++    defer s.deinit();
++    _ = f.pass(&s, &prompt, try s.begin(arena.allocator(), &prompt, 4, &.{}, &.{}, null, &.{}));
++    _ = f.pass(&s, &prompt, try s.begin(arena.allocator(), &prompt, 8, &.{}, &.{}, null, &.{}));
++    const deep = (try s.lookup(arena.allocator(), &prompt, 8, &.{}, &.{}, &.{})).entry.?;
++    try std.testing.expectEqual(@as(u32, 8), deep.at);
++    s.availability = struct {
++        fn check(ptr: *anyopaque, saved: pc.Saved) pc.Store.Availability {
++            const fake: *Fake = @ptrCast(@alignCast(ptr));
++            const state: *Fake.State = @ptrCast(@alignCast(saved));
++            if (state.at != 8) return .ready;
++            return if (fake.fail_restore) .stale else .busy;
++        }
++    }.check;
++    s.collectExpired();
++    try std.testing.expect(!deep.expired);
++    try std.testing.expect(s.reborrow(deep.serial) == null);
++    try std.testing.expectEqual(@as(u32, 4), s.find(&prompt, &.{}, &.{}).?.at);
++    f.fail_restore = true;
++    s.collectExpired();
++    try std.testing.expect(deep.expired);
++    try std.testing.expectEqual(@as(usize, 2), f.live);
++    s.release(deep);
++    try std.testing.expectEqual(@as(usize, 1), f.live);
++    try std.testing.expectEqual(@as(u32, 4), s.find(&prompt, &.{}, &.{}).?.at);
++}
++
++test "equal prefix tokens and restore depth with different producer chunk starts" {
++    var f: Fake = .{ .gpa = a };
++    var s = pc.Store.init(a, f.snapshots(), .{ .planned = true, .match_chunk_starts = true }, 1000);
++    defer s.deinit();
++    const first = [_]u32{ 2, 6, 8 };
++    const second = [_]u32{ 3, 6, 9 };
++    f.at = 6;
++    try std.testing.expect(s.keep(&prompt, 6, null, &first, &.{}));
++    try std.testing.expect(s.find(&prompt, &second, &.{}) == null);
++    try std.testing.expect(s.keep(&prompt, 6, null, &second, &.{}));
++    try std.testing.expectEqual(@as(usize, 2), f.live);
++    try std.testing.expect(s.find(&prompt, &first, &.{}) != s.find(&prompt, &second, &.{}));
++    try std.testing.expect(s.find(&prompt, &.{ 2, 6, 9 }, &.{}) == s.find(&prompt, &first, &.{}));
++}
+diff --git a/zig/src/core/prompt_cuts.zig b/zig/src/core/prompt_cuts.zig
+index ada40c75f..144693ff8 100644
+--- a/zig/src/core/prompt_cuts.zig
++++ b/zig/src/core/prompt_cuts.zig
+@@ -1,6 +1,12 @@
+ //! Where a prompt pass cuts its chunks, for the prompt cache's resumes and marks.
+ const modes = @import("cache_modes.zig");
+ 
++/// The producer plan before a snapshot. The cut itself is checked by Store.usable.
++pub fn before(starts: []const u32, at: u32) []const u32 {
++    for (starts, 0..) |pos, i| if (pos >= at) return starts[0..i];
++    return starts;
++}
++
+ /// The chunk start at or before `at` (0 when none).
+ pub fn floorStart(starts: []const u32, at: u32) u32 {
+     var best: u32 = 0;
+diff --git a/zig/src/core/prompt_rules.zig b/zig/src/core/prompt_rules.zig
+index e999872a4..b7859dfb1 100644
+--- a/zig/src/core/prompt_rules.zig
++++ b/zig/src/core/prompt_rules.zig
+@@ -4,6 +4,8 @@ pub const Rules = struct {
+     lookahead: u32 = 0,
+     /// Prompt kernels that change arithmetic with a chunk's rows: resume and keep only at the request's chunk starts.
+     planned: bool = false,
++    /// A snapshot can resume only when the request also has the same earlier chunk boundaries.
++    match_chunk_starts: bool = false,
+     /// A planned family's own zero-anchored chunk rows, its starts when a request names none (0: none).
+     grid: u32 = 0,
+     /// A mark other than the history's is kept only this far from every other mark and the resume point.
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index cd87fc91e..352e71955 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -115,6 +115,7 @@ pub const Engine = struct {
+     chunk_rows: usize = 0,
+     chunk_gen: u64 = 0,
+     pass_rows: usize = prompt_rows, // the most rows one prompt pass takes (prompt_rows or wide_rows)
++    stable_prefill: bool = false,
+     tail_merge: bool = false, // TF_INKLING2_TAIL_MERGE: no last pass under the tiled expert kernels' rows (tailAt)
+     batch_sample: bool = true, // TF_INKLING2_BATCH_SAMPLE: batch all sampled streams in verifyShared into one gather/draw/sync
+     stream_limit: usize = max_shared, // streams one shared decode forward admits (TF_INKLING2_SHARED_STREAMS)
+@@ -162,6 +163,7 @@ pub const Engine = struct {
+         const heads = e.w.share.heads.len();
+         const kv = e.w.share.kv.len();
+         e.pass_rows = try passRows(&e.w);
++        e.stable_prefill = try env.read(bool, "TF_INKLING2_STABLE_PREFILL", false);
+         e.tail_merge = try @import("sys").environment.read(bool, "TF_INKLING2_TAIL_MERGE", true);
+         if (e.tail_merge) std.log.info("inkling2: TF_INKLING2_TAIL_MERGE=1: a prompt whose last pass would take under {d} rows takes one grid step before it, so the last pass stays on the tiled expert kernels (its rows' bits change)", .{@import("experts.zig").prompt_from});
+         std.log.info("inkling2: TF_INKLING2_PROMPT_ROWS={d}: a prompt pass takes up to {d} rows (the cache's grid {d})", .{ e.pass_rows, e.pass_rows, prompt_rows });
+@@ -474,7 +476,7 @@ pub const Engine = struct {
+         var n: usize = 0;
+         while (at < end) : (at += n) {
+             n = @min(end - at, most);
+-            const item = [_]fw.Item{.{ .slot = e.slot, .ids = @ptrCast(ids[at - start..][0..n]) }};
++            const item = [_]fw.Item{.{ .slot = e.slot, .ids = @ptrCast(ids[at - start ..][0..n]) }};
+             var g = f;
+             g.skip_logits = at + n < total; // only the prompt's last call has a draw to make
+             if (e.rows.len > 0 and e.rows[e.slot].spans.items.len > 0) g.images = .{ .rows = e.rows[e.slot].buf.?.ptr, .spans = e.rows[e.slot].spans.items, .lo = at };
+@@ -989,3 +991,17 @@ test "engine: the stream limit sizes a shared forward's rows and the four decode
+     const saved = @as(usize, c.layers) * hist.layerBytes() + 2 * rows * vocab * 2 + rows * (vocab / 2) * 4;
+     try std.testing.expectEqual(@as(usize, 304_533_504), saved); // 290.4 MiB a rank: 180.0 history + 73.6 sampler + 36.8 logits
+ }
++
++/// The server supplies ordered, token-derived chunk starts. Raw requests use the zero-anchored pass grid.
++pub fn plannedRows(step: usize, at: usize, starts: []const u32) usize {
++    if (starts.len == 0) return step - at % step;
++    return passAt(step, at, starts);
++}
++
++test "planned prefill takes the same suffix from a kept request boundary" {
++    const starts = [_]u32{ 11, 2059, 6745, 6820 };
++    try std.testing.expectEqual(@as(usize, 11), plannedRows(4096, 0, &starts));
++    try std.testing.expectEqual(@as(usize, 2048), plannedRows(4096, 11, &starts));
++    try std.testing.expectEqual(@as(usize, 75), plannedRows(4096, 6745, &starts));
++    try std.testing.expectEqual(@as(usize, 4096), plannedRows(4096, 4096, &.{}));
++}
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 860d16746..caec47ca5 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -136,7 +136,7 @@ pub const Lanes = struct {
+         return h;
+     }
+ 
+-    fn taken(self: *const Lanes, slot: usize) bool {
++    pub fn taken(self: *const Lanes, slot: usize) bool {
+         var it = self.lanes.valueIterator();
+         while (it.next()) |l| if (l.slot == slot) return true;
+         return false;
+@@ -214,6 +214,12 @@ pub const Lanes = struct {
+         const saved = s.reuse.saved orelse return null;
+         const k: *const follow.Kept = @ptrCast(@alignCast(saved));
+         const w = self.x.e.states.where(k.id);
++        // Admission may have borrowed this entry before a different stream claimed its slot.
++        // Return the borrow as unused so the live checkpoint stays available after that stream leaves.
++        if (self.x.e.stable_prefill and w != null and w.?.slot != slot) {
++            s.reuse.saved = null;
++            return null;
++        }
+         if (k.at != s.reuse.at or k.at == 0 or k.at >= len or w == null or w.?.slot != slot) {
+             s.reuse_failed = true;
+             s.reuse_error = if (k.at == 0 or k.at >= len) error.SnapshotNotPrefix else if (k.at != s.reuse.at) error.SnapshotOutOfStep else error.SnapshotStale;
+@@ -250,6 +256,7 @@ pub const Lanes = struct {
+             if (resume_id == null) mark(s, at);
+             rows = self.passRows(s, at);
+             const done = try self.x.chunk(s.prompt(), at, rows, resume_id, .{ .ptr = s, .check = cancelled });
++            lanes.prefill_widths.completed(self.x.e.gpa, s, @min(rows, s.prompt().len - at));
+             s.fill_at.store(@intCast(@min(s.prompt().len, at + rows)), .monotonic);
+             if (sink) |k| {
+                 const end = @min(s.prompt().len, at + rows);
+@@ -275,6 +282,7 @@ pub const Lanes = struct {
+         if (from == null) mark(s, at);
+         const rows = self.passRows(s, at);
+         const done = try self.x.chunk(s.prompt(), at, rows, if (from) |r| r.id else null, .{ .ptr = s, .check = cancelled });
++        lanes.prefill_widths.completed(self.x.e.gpa, s, @min(rows, s.prompt().len - at));
+         s.fill_at.store(@intCast(@min(s.prompt().len, at + rows)), .monotonic);
+         if (done) |first| {
+             l.first = self.take(first);
+@@ -288,6 +296,7 @@ pub const Lanes = struct {
+     /// The rows the pass at `at` takes: two grid steps (TF_INKLING2_PROMPT_ROWS=4096) unless the cache marked the
+     /// state between them, which only a pass that ends there can keep (mark runs at each pass's start).
+     fn passRows(self: *const Lanes, s: *const lanes.Stream, at: usize) usize {
++        if (self.x.e.stable_prefill) return engine.plannedRows(self.x.e.pass_rows, at, s.chunks);
+         const marks: []const u32 = if (s.reuse.hook != null) s.reuse.marks else &.{};
+         if (self.x.e.tail_merge) return engine.tailAt(self.x.e.pass_rows, at, marks, s.prompt_len);
+         return engine.passAt(self.x.e.pass_rows, at, marks);
+diff --git a/zig/src/families/inkling2/native.zig b/zig/src/families/inkling2/native.zig
+index 862145519..963d10130 100644
+--- a/zig/src/families/inkling2/native.zig
++++ b/zig/src/families/inkling2/native.zig
+@@ -272,6 +272,28 @@ fn reserveFn(ptr: *anyopaque, streams: u32) anyerror!void {
+     try own.lanes.x.reserve(streams);
+ }
+ 
++/// Match the cache's admissible cuts to the plan used by both prompt execution entry points.
++pub fn configurePromptCache(ptr: *anyopaque, store: anytype) void {
++    const own: *Owned = @ptrCast(@alignCast(ptr));
++    if (!own.e.stable_prefill) return;
++    store.rules.planned = true;
++    store.rules.match_chunk_starts = true;
++    store.rules.grid = @intCast(own.e.pass_rows);
++    store.availability = struct {
++        fn check(target: *anyopaque, saved: *anyopaque) @TypeOf(store.*).Availability {
++            const o: *Owned = @ptrCast(@alignCast(target));
++            const k: *const follow.Kept = @ptrCast(@alignCast(saved));
++            const state = o.e.states.where(k.id) orelse return .stale;
++            return if (o.lanes.taken(state.slot)) .busy else .ready;
++        }
++    }.check;
++}
++
++pub fn requestStep(ptr: *anyopaque, default: u32) u32 {
++    const own: *Owned = @ptrCast(@alignCast(ptr));
++    return if (own.e.stable_prefill) @intCast(own.e.pass_rows) else default;
++}
++
+ /// A state kept at `at`: its bytes on this rank (rings and conv states; the global rows stay in their slot).
+ pub fn snap_bytes(ptr: *anyopaque, at: u32) u64 {
+     const own: *Owned = @ptrCast(@alignCast(ptr));
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index 528964731..015594968 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -412,6 +412,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+             if (disk) |rows| rows.deinit();
+             h.store = null;
+         }
++        if (@hasDecl(F, "configurePromptCache")) F.configurePromptCache(loaded.target, store);
+         try kv_pages.store(F, store, loaded, kept); // its snapshot slots, before a disk probe takes one
+         h.store = store;
+         if (o.learn_conversations) if (o.learn) |root| {
+@@ -466,7 +467,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+         .lanes = streams,
+         .draft_sources = .{ .drafter = served.source },
+         .context_window = @intCast(window),
+-        .prefill_step = snaps.requestStep(F),
++        .prefill_step = if (@hasDecl(F, "requestStep")) F.requestStep(loaded.target, snaps.requestStep(F)) else snaps.requestStep(F),
+         .prefill_min_chunk = snaps.requestMinimum(F),
+         .startup = h.startup,
+         .cuda_pool_after_warmup = pool_sizing,
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 8f8368105..01015b085 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -183,6 +183,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_GLM_WORLD", .scope = .glm, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_RANK", .scope = .minimax_m3, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
+     .{ .name = "TF_INKLING2_KEEP_WINDOW_FULL_CHARGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (charge compact snapshots at full-ring size for matched cache-policy comparisons; default 0)" },
++    .{ .name = "TF_INKLING2_STABLE_PREFILL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (plan prefill from request chunk starts and resume live checkpoints on free slots; default 0)" },
+     .{ .name = "TF_INKLING2_RANK", .scope = .inkling2, .kind = .u32, .forms = "a whole rank index, 0..world-1 (unset with TF_INKLING2_WORLD gives one rank)" },
+     .{ .name = "TF_INKLING2_WORLD", .scope = .inkling2, .kind = .u32, .min = 1, .forms = "a whole rank count, 2 or 4 on CUDA (unset with TF_INKLING2_RANK gives one rank)" },
+     .{ .name = "TF_INKLING2_ATTN_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1, lossy: decode rows read e4m3 row-scaled copies of the q, gate and o projections; unset or blank is 0)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index da516ae48..d4b9a106c 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -137,6 +137,7 @@ const valid = [_]Case{
+     .{ .name = "TF_ROCE_GID_INDEX", .raw = "2147483647", .n = 2147483647 },
+     .{ .name = "TF_MINIMAX_RANK", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_KEEP_WINDOW_FULL_CHARGE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_STABLE_PREFILL", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_RANK", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_WORLD", .raw = "2", .n = 2 },
+     .{ .name = "TF_INKLING2_EXL3_LDG", .raw = "1", .n = 1 },

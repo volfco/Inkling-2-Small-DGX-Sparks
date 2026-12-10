@@ -1,0 +1,83 @@
+From b8e52a63228b9007e594ca9a13cba5392979a90b Mon Sep 17 00:00:00 2001
+From: colum <git@volf.co>
+Date: Fri, 4 Dec 2026 12:49:41 -0800
+Subject: [PATCH] 0102 inkling2: TF_INKLING2_REL_FUSED_DECODE opts decode
+ sliding calls into in-tile rel biases
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+New opt-in flag TF_INKLING2_REL_FUSED_DECODE (default 0): when set, decode
+sliding int4 calls take the fused in-tile rel-bias path (tf_ink2_attn_db4r)
+instead of materializing the bias table with tf_ink2_rel_table, exactly as
+sliding prompt calls do under TF_INKLING2_REL_FUSED. The call site's
+`!f.decode` becomes `(!f.decode or f.m.attn.rel_fused_decode)`; everything
+else (fusesRel gate: int4 cache + prefetching kernels + REL_FUSED, the
+internal attendWithSlab check, the db4r launch shape, global layers, the
+prompt path, verify/draft calls) is unchanged. Flag off launches rel_table
+exactly as before.
+
+The fused path is bit-exact in principle: the tile makes each 64-key tile's
+biases with the same 16 ordered FFMAs over j as tf_ink2_rel_table and a
+single bf16 round, before any score adds them. Decode occupancy and perf
+are unproven — db4r carries 47.7 KB of static shared memory, which may
+lower occupancy on small decode batches — so this flag is an A/B arm, not
+a default; the fallback (flag unset or 0) is the current behavior.
+---
+ zig/src/families/inkling2/forward.zig | 5 +++--
+ zig/src/families/inkling2/kernels.zig | 2 ++
+ zig/src/platform/environment.zig      | 1 +
+ 3 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index c8b854f..3dded37 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1339,9 +1339,10 @@ pub const Forward = struct {
+                 try ops.conv(k, s, .{ .hist = histAt(hs, i, 1), .x = b.vf, .state = cv[1], .w = a.v_conv, .dyn = if (global) b.dv else 0, .heads = @intCast(f.shape.kv), .c = @intCast(kvw), .rows = @intCast(n), .mode = 0, .out = b.vraw, .segs = conv_segs, .state_stride = @intCast(3 * kvw) }, streams);
+                 try kernels.prep(&f.m.attn, s, rows, lay_i, prep, .{ b.q, b.kraw, b.vraw, b.r }, .{ a.q_scale, a.rel_scale }, b.qo, b.relo, st.cache(i));
+             }
+-            // TF_INKLING2_REL_FUSED: a sliding prompt call's attention makes its biases in the tile (the same bits);
++            // TF_INKLING2_REL_FUSED: a sliding call's attention makes its biases in the tile (the same bits);
+             // decode and verify calls keep the table (47.7 KB smem db4r lowers occupancy on small decode batches)
+-            const rp: ?[2]u64 = if (!f.decode and !global and kernels.fusesRel(&f.m.attn, st.cache(i))) .{ b.relo, a.rel_proj } else null;
++            // unless TF_INKLING2_REL_FUSED_DECODE is set (an occupancy experiment, not a default)
++            const rp: ?[2]u64 = if ((!f.decode or f.m.attn.rel_fused_decode) and !global and kernels.fusesRel(&f.m.attn, st.cache(i))) .{ b.relo, a.rel_proj } else null;
+             if (rp == null) try kernels.relTable(&f.m.attn, s, rows, b.relo, a.rel_proj, b.tab);
+             const preexp_slab: u64 = if (!f.decode and global and b.exs_body_bytes >= @as(usize, f.shape.kv) * lay_i.chunk * 256) b.exs.body else 0;
+             if (p.stripe == 0) {
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index c9c6d5b..f093eea 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -160,6 +160,7 @@ pub const Kernels = struct {
+     fa2_sliding: bool = false,
+     rel_fused: bool = false, // TF_INKLING2_REL_FUSED: sliding prompt calls on int4 caches skip tf_ink2_rel_table
+     sliding_fused: bool = false, // TF_INKLING2_SLIDING_FUSED: sliding int4 decode calls fold the merge into attention (tf_ink2_attn_db4s)
++    rel_fused_decode: bool = false, // TF_INKLING2_REL_FUSED_DECODE: decode sliding calls too (occupancy experiment)
+     db: Db = .auto,
+     sms: u32 = 48, // the device's multiprocessors (bf16's prefetching blocks take one each)
+     /// TF_INKLING2_PDL (Modules.load sets it): prep_conv, rel_table, attn{,8,4}, attn_db{,8,4} and merge{,4} launch
+@@ -202,6 +203,7 @@ pub const Kernels = struct {
+             .fa2_sliding = try env.read(bool, "TF_INKLING2_FA2_SLIDING", true),
+             .rel_fused = try env.read(bool, "TF_INKLING2_REL_FUSED", true),
+             .sliding_fused = try env.read(bool, "TF_INKLING2_SLIDING_FUSED", false),
++            .rel_fused_decode = try env.read(bool, "TF_INKLING2_REL_FUSED_DECODE", false),
+             .db = if (db) |on| (if (on) Db.on else Db.off) else .auto,
+             .mod = mod,
+             .pmod = pmod,
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index be13ed2..26d32c7 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -228,6 +228,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_MIX_PRE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: each completed residual block's rr and later mix scores are made once, tf_ink2_mix_pre, and wide mixes read them, tf_ink2_mix_rows_pre; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_REL_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: sliding prompt calls on int4 caches make their rel biases inside attention, tf_ink2_attn_db4r, with no bias table; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_SLIDING_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a sliding int4 decode call runs the whole window in tf_ink2_attn_db4s and applies the merge epilogue inline, skipping tf_ink2_merge4; the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_REL_FUSED_DECODE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode sliding calls on int4 caches make their rel biases inside attention, tf_ink2_attn_db4r, with no bias table; an occupancy experiment, not a default; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_FA2_SLIDING", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: single-stream sliding prompt calls on int4 caches run single-pass FA2 with fused sink/Hadamard/gate epilogue, tf_ink2_attn_sl_prompt4; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT4_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: global int4 prompt attention runs Blackwell native FP8 E4M3 m16n8k32, tf_ink2_attn_prompt4_fp8; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT4_PREEXP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: pre-expand each 16K global int4 KV chunk once into idle expert scratch before tf_ink2_attn_prompt4_fp8_preexp; unset or blank is 1)" },
+-- 
+2.56.1
+

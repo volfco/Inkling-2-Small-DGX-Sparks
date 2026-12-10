@@ -1,0 +1,1517 @@
+# 0150 inkling2: neutral-bundle of benchmarked-neutral, bit-exact experimental patches (ONE patch for the
+# image build, after production 6da92592d + patches/0121, 0129, 0133, 0139). Every component is flag-gated,
+# default off; flags off == production, byte-for-byte path. Included (each behind its own flag, behaviour
+# exactly as originally benchmarked):
+#   0102 TF_INKLING2_ROUTE_FIXED=1        route kernel at C=4608, fixed loop count (byte-equal gate in tools/route_fixed; no serving arm run)
+#   0111 TF_INKLING2_Q8_CAP_MASK_SKIP=1   skip fully grammar-masked head tiles (rebased patch; see PI-REBASE.md)
+#   0112 TF_INKLING2_REL_FUSED_DECODE=1   decode sliding calls take in-tile rel biases
+#   0113 TF_INKLING2_L2_PREFETCH_BATCH=1  o-stage L2 prefetches in one launch, 0104 cap per segment (re-anchored patch)
+#   0114 TF_INKLING2_CONV_MIX_FUSED=1     residual conv fused into decode mix (one row/stream only)
+#   0123 TF_INKLING2_PLAN_EARLY=1         absorb step broadcast before rank-0 absorb passes
+#   0127 TF_INKLING2_EXL3_LDG=1 and/or TF_INKLING2_EXL3_SWZ=2   EXL3 decode ldg load path / grid order
+#   0130 TF_INKLING2_CONV_HIST_SKIP=1     no conv-history stores on all-single-row shared rounds (rebased patch)
+#   0132 TF_INKLING2_MIX_PRE_REUSE=1      softmax numerator reuse in mix_rows_pre v1r/v3r
+#   0140 TF_INKLING2_ROCE_ONE_RAIL_BYTES=73728  small RoCE exchanges on stripe 0 alone
+# Excluded: 0115 (no flag: always-on for n<32 rows, fails the flag-gated rule); 0135 (memory cost, per job);
+# 0110, 0116-0120, 0122, 0126, 0128, 0131, 0136 (regressions/killed); 0134, 0137 (correctness defects, todo.md
+# "Merge review of 0134 and 0137"). Per-candidate commits are in the pibundle worktree; env-registry hunks
+# that collided were re-anchored by hand (rows only, no behaviour change). Full audit: runs/impl-20261206/BUNDLE-0150.md.
+# .cu hunks are UNCOMPILED (no nvcc on the authoring host); Zig gate + apply-checks verified, see PI-BUNDLE.md.
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 4d045033f..243c5db0b 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -444,6 +444,27 @@ extern "C" __global__ void tf_exl3_grouped_dec_1t_si(tf_exl3::GroupedArgs a) {
+     tf_exl3::dec_body<1, GROUPED_LOAD, true>(a, blockIdx.y, blockIdx.x, blockIdx.z);
+ }
+ 
++// TF_INKLING2_EXL3_SWZ=2 and TF_INKLING2_EXL3_LDG's variants of the four kernels above, one kernel a (grid, load
++// path, shared-input) pair so the default kernels' SASS stays as it was. A grid only permutes which blockIdx carries
++// (item, block, zz): dec_body's split and mat come from zz alone, z's partial slots key on (split, mat, row, column)
++// and the split-k counts are launch-side, so every variant makes bit-for-bit tf_exl3_grouped_dec_1's z at any grid
++// (the reduction order follows z's layout, not the CTA order). The ldg variants read the k tiles with
++// ld.global.nc.L1::no_allocate.v4 into the cp.async ring's words (warp_tiles_ring_ldg), also bit-for-bit.
++#define TF_EXL3_DEC_VAR(NAME, U, N, Z, LDG_, SI_)                                                            \
++    extern "C" __global__ void NAME(tf_exl3::GroupedArgs a) {                                                 \
++        tf_pdl::enter();                                                                                     \
++        tf_exl3::dec_body<1, GROUPED_LOAD, SI_, LDG_>(a, U, N, Z);                                            \
++    }
++TF_EXL3_DEC_VAR(tf_exl3_grouped_dec_1z, blockIdx.z, blockIdx.x, blockIdx.y, false, false)
++TF_EXL3_DEC_VAR(tf_exl3_grouped_dec_1z_si, blockIdx.z, blockIdx.x, blockIdx.y, false, true)
++TF_EXL3_DEC_VAR(tf_exl3_grouped_dec_1_ldg, blockIdx.x, blockIdx.y, blockIdx.z, true, false)
++TF_EXL3_DEC_VAR(tf_exl3_grouped_dec_1_ldg_si, blockIdx.x, blockIdx.y, blockIdx.z, true, true)
++TF_EXL3_DEC_VAR(tf_exl3_grouped_dec_1t_ldg, blockIdx.y, blockIdx.x, blockIdx.z, true, false)
++TF_EXL3_DEC_VAR(tf_exl3_grouped_dec_1t_ldg_si, blockIdx.y, blockIdx.x, blockIdx.z, true, true)
++TF_EXL3_DEC_VAR(tf_exl3_grouped_dec_1z_ldg, blockIdx.z, blockIdx.x, blockIdx.y, true, false)
++TF_EXL3_DEC_VAR(tf_exl3_grouped_dec_1z_ldg_si, blockIdx.z, blockIdx.x, blockIdx.y, true, true)
++#undef TF_EXL3_DEC_VAR
++
+ // Gate and up of one mcg width (4: 2 bits, 6: 3 bits, 8: 4 bits), the softcapped SwiGLU (act_mode 3), 64-member items.
+ template <int K2>
+ __device__ __forceinline__ void prompt_gu_capped(const half* __restrict__ Xg, const half* __restrict__ Xu,
+diff --git a/zig/kernels/cuda/exl3_grouped_dec.cuh b/zig/kernels/cuda/exl3_grouped_dec.cuh
+index d1d7e089e..5590ae024 100644
+--- a/zig/kernels/cuda/exl3_grouped_dec.cuh
++++ b/zig/kernels/cuda/exl3_grouped_dec.cuh
+@@ -62,10 +62,74 @@ __device__ __forceinline__ void warp_tiles_ring(const uint32_t* T, int ntiles, i
+     tf_common::cp_wait<0>();
+ }
+ 
++// warp_tiles_ring's tiles, sums and k order with ld.global.nc.L1::no_allocate.v4 (tf_common::ld_nc) loads: each lane
++// holds the next two k tiles' one 16-byte piece in registers and stashes one into the ring slot before the tile it
++// feeds decodes, so a tile's load latency sits under the previous tile's mma work where the cp.async ring has the
++// copy engine (GB10 measured ldg reads ahead of cp.async, runs/w4/RESULTS.md; the killed 2026-12-05 0118 variant
++// lost in its two-step unpack loop instead). The pieces land in the same ring words as cp16z writes, so decode_lane's
++// w, the mma order and the fp32 sums are warp_tiles_ring's: z is bit-for-bit the cp.async kernel's. Distinct from
++// 0118 (runs/sweep-20261204/patches/0118-*): the any-width kernel and DEC_STAGES ring slots with two tiles in
++// flight, not width-specialized _k4/_k6/_k8 kernels on a two-step STEP buffer.
++template <int CB, int K2, int NT>
++__device__ __forceinline__ void warp_tiles_ring_ldg(const uint32_t* T, int ntiles, int kt0, int nkt, int nt0,
++                                                    const half* (&x0)[1], const half* (&x1)[1], const int (&r0)[1],
++                                                    const int (&r1)[1], int lane, float (&acc)[1][NT][2][4],
++                                                    uint32_t* ring) {
++    constexpr int TW = tile_words<K2>(), LW = lane_words<K2>(), SW = NT * TW, PIECES = SW / 4;
++    static_assert(PIECES <= 32, "the ring widths take one 16-byte piece a lane a k tile");
++    const bool ok0 = r0[0] >= 0, ok1 = r1[0] >= 0;
++    const size_t kstride = (size_t)ntiles * TW;
++    const uint32_t* tb = T + (size_t)kt0 * kstride + (size_t)nt0 * TW;
++    int word, offset;
++    lane_start<K2>(lane, word, offset);
++    auto load = [&](int i) -> uint4 {   // this lane's piece of k tile i, zero past the warp's range
++        if (lane >= PIECES || i >= nkt) return make_uint4(0u, 0u, 0u, 0u);
++        return tf_common::ld_nc(reinterpret_cast<const uint4*>(tb + (size_t)i * kstride) + lane);
++    };
++    uint4 hold[2] = { load(0), load(1) };
++    for (int i = 0; i < nkt; ++i) {
++        uint32_t* st = ring + (i % DEC_STAGES) * SW;
++        if (lane < PIECES) *reinterpret_cast<uint4*>(st + 4 * lane) = hold[0];
++        __syncwarp();   // every lane's piece of tile i landed (and tile i - 1's slot was read before this write)
++        hold[0] = hold[1];
++        hold[1] = load(i + 2);   // tile i + 2's latency sits under tile i's decode
++        const int k = (kt0 + i) * 16;
++        uint32_t a[1][4];
++        a[0][0] = ok0 ? *reinterpret_cast<const uint32_t*>(x0[0] + k) : 0u;
++        a[0][1] = ok1 ? *reinterpret_cast<const uint32_t*>(x1[0] + k) : 0u;
++        a[0][2] = ok0 ? *reinterpret_cast<const uint32_t*>(x0[0] + k + 8) : 0u;
++        a[0][3] = ok1 ? *reinterpret_cast<const uint32_t*>(x1[0] + k + 8) : 0u;
++#pragma unroll
++        for (int j = 0; j < NT; ++j) {
++            uint32_t w[LW];
++#pragma unroll
++            for (int l = 0; l < LW; ++l) w[l] = st[j * TW + (word + l) % TW];
++            uint32_t b0[2], b1[2];
++            decode_lane<K2, CB>(w, lane, b0, b1);
++            mma16816(acc[0][j][0], a[0], b0);
++            mma16816(acc[0][j][1], a[0], b1);
++        }
++    }
++}
++
++// The ring's k tiles on load path LDG: the cp.async ring, or its ldg variant (TF_INKLING2_EXL3_LDG). Same tiles,
++// ring words and sums either way (bit-exact).
++template <int CB, int K2, int NT, bool LDG>
++__device__ __forceinline__ void ring_tiles(const uint32_t* T, int ntiles, int kt0, int nkt, int nt0,
++                                           const half* (&x0)[1], const half* (&x1)[1], const int (&r0)[1],
++                                           const int (&r1)[1], int lane, float (&acc)[1][NT][2][4], uint32_t* ring) {
++    if constexpr (LDG) {
++        warp_tiles_ring_ldg<CB, K2, NT>(T, ntiles, kt0, nkt, nt0, x0, x1, r0, r1, lane, acc, ring);
++    } else {
++        warp_tiles_ring<CB, K2, NT>(T, ntiles, kt0, nkt, nt0, x0, x1, r0, r1, lane, acc, ring);
++    }
++}
++
+ // grouped_body<CB, DEC_NT, DEC_W, LOAD, 1> with the shared sums and the rings in one buffer: the same programs, k order
+ // and fp32 sums, so the same z as tf_exl3_grouped_1 (64 columns a block: grid y n / 64).
+ // SHARED_IN: gate and up share one rotated input per row (x0[r / slots]), eliminating 16x rot_in traffic.
+-template <int CB, int LOAD, bool SHARED_IN = false>
++// LDG: the ring widths' k tiles load with ld.global.nc.L1::no_allocate.v4 (ring_tiles), TF_INKLING2_EXL3_LDG.
++template <int CB, int LOAD, bool SHARED_IN = false, bool LDG = false>
+ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock, int zz) {
+     constexpr int NT = DEC_NT, W = DEC_W, M = 16;
+     if (u >= a.ucount[0]) return;
+@@ -114,13 +178,13 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
+ 
+     switch (k2) {
+         case 4:
+-            warp_tiles_ring<CB, 4, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
++            ring_tiles<CB, 4, NT, LDG>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
+             break;
+         case 6:
+-            warp_tiles_ring<CB, 6, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
++            ring_tiles<CB, 6, NT, LDG>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
+             break;
+         case 8:
+-            warp_tiles_ring<CB, 8, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
++            ring_tiles<CB, 8, NT, LDG>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
+             break;
+ #define TF_EXL3D_CASE(K2_)                                                                               \
+     case K2_:                                                                                            \
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index cae74630d..84a15e72f 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -1118,6 +1118,35 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_l2_prefetch(const char
+     }
+ }
+ 
++// TF_INKLING2_L2_PREFETCH_BATCH (0113, default 0): one side-stream launch for the o stage's two prefetches (the
++// codes and their scales). Blocks [0, blk0) cover segment 0, the rest segment 1; each segment strides its blocks
++// by 16 KiB a thread, as tf_ink2_l2_prefetch does. blk0 is passed by the host, which applies
++// TF_INKLING2_L2_PREFETCH_MAX_BLOCKS to each segment (ops.zig l2Prefetch2) -- the kernel does not re-derive it,
++// so capped and uncapped splits both follow the host's grid. The grid is blk0 + blk1, so segment 1's block count
++// is gridDim.x - blk0; unequal segment sizes need no special case. Hints only: nothing is written, so the bits
++// of every kernel stay as they are.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_l2_prefetch2(const char* __restrict__ p0, long long bytes0,
++                                                                       const char* __restrict__ p1, long long bytes1,
++                                                                       int blk0_i) {
++    constexpr long long kChunk = 16384;
++    const unsigned blk0 = static_cast<unsigned>(blk0_i);
++    const bool seg0 = blockIdx.x < blk0;
++    const char* const p = seg0 ? p0 : p1;
++    const long long bytes = seg0 ? bytes0 : bytes1;
++    const unsigned blk = seg0 ? blockIdx.x : blockIdx.x - blk0;
++    const unsigned nblk = seg0 ? blk0 : gridDim.x - blk0;
++    const long long step = static_cast<long long>(nblk) * blockDim.x * kChunk;
++    for (long long at = (static_cast<long long>(blk) * blockDim.x + threadIdx.x) * kChunk; at < bytes; at += step) {
++        const long long left = bytes - at;
++#if __CUDA_ARCH__ >= 900
++        const unsigned n = static_cast<unsigned>(left < kChunk ? left : kChunk) & ~15u;  // 16-byte multiples
++        if (n) asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(p + at), "r"(n) : "memory");
++#else
++        for (long long o = 0; o < left && o < kChunk; o += 128) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p + at + o));
++#endif
++    }
++}
++
+ // TF_INKLING2_MIX_PRE: a completed block's mix inputs once, when the block is made. A finished block never changes, so
+ // each row's reciprocal RMS and its dots with every later mix query (the boundary layer's MLP mix, each later layer's
+ // attention and MLP mixes, the final mix) are made here, eight rows a 512-thread block, each query read once for them.
+@@ -1389,6 +1418,159 @@ extern "C" __global__ void TF_INK2_MIX_CL_DIMS __launch_bounds__(kMixClT) tf_ink
+ #endif
+ }
+ 
++// TF_INKLING2_CONV_MIX_FUSED: tf_ink2_conv's mode 1 (this call site's decode conv: no dyn, C = 4608) and
++// tf_ink2_mix_cl_c4608 in one launch. The conv's rows are separate clusters (a row a cluster, the mix's grid); the
++// conv's three-input history per row is read from x and, before a stream's first row, from the pre-call state — the
++// same values tf_ink2_conv reads. resid is written as usual (it is the residual stream) and the mix reads it from
++// registers instead of global memory. Launched only when every stream contributes exactly one row (streams == rows),
++// so the one row of a stream reads the old state and then writes the new one in the same threads: the program order
++// tf_ink2_conv gets from its single block. The same bits as the two launches back to back. Dependent launch.
++struct ConvMixArgs {
++    ConvArgs conv;
++    MixArgs mix;
++    int streams;  // segs entries; every stream has exactly one row (the launcher checks)
++};
++static_assert(offsetof(ConvMixArgs, mix) == sizeof(ConvArgs), "ConvMixArgs: ConvArgs must pack first");
++static_assert(offsetof(ConvMixArgs, streams) == sizeof(ConvArgs) + sizeof(MixArgs), "ConvMixArgs: MixArgs must pack second");
++extern "C" __global__ void TF_INK2_MIX_CL_DIMS __launch_bounds__(kMixClT) tf_ink2_conv_mix(const ConvMixArgs a) {
++#if __CUDA_ARCH__ < 900
++    __trap();
++#else
++    tf_pdl::enter();
++    const ConvArgs& cv = a.conv;
++    const MixArgs& mx = a.mix;
++    constexpr int kN = kMaxBlocks + 1;
++    constexpr int K = 9;  // C = 4608
++    const int C = mx.C;   // 4608, checked by the launcher
++    const size_t row = blockIdx.x;
++    const int tt = static_cast<int>(row);
++    const int tid = threadIdx.x;
++    auto cl = cooperative_groups::this_cluster();
++    const int t = static_cast<int>(cl.block_rank()) * kMixClT + tid, w = t >> 5;
++    // this row's stream: one row a stream (the launcher checks), so t0 == tt and tend == tt + 1
++    int4 sg = make_int4(0, cv.rows, 0, 0);
++    if (cv.segs)
++        for (int j = 0; j < a.streams; ++j) {
++            const int4 s = cv.segs[j];
++            if (tt >= s.x && tt < s.x + s.y) { sg = s; break; }
++        }
++    if (sg.y != 1) __trap();  // the launcher checks streams == rows; anything else would race the state hand-off
++    float* st = cv.state + static_cast<long long>(sg.z) * cv.state_stride;
++    const int t0 = sg.x;
++    // x(j) for the conv's history: x itself, or the pre-call state before this stream's first row
++    const auto prior = [&](int c, int j) {
++        if (j >= t0) {
++            const size_t at = static_cast<size_t>(j) * C + c;
++            float x = cv.x_bf16 ? bf(static_cast<const uint16_t*>(cv.x)[at]) : static_cast<const float*>(cv.x)[at];
++            for (int r = 1; r < cv.parts; ++r) x += static_cast<const float*>(cv.x)[at + r * cv.part_stride];
++            return cv.round_in ? bfr(x) : x;
++        }
++        return st[(j - t0 + 3) * C + c];
++    };
++    float resid_v[K];
++#pragma unroll
++    for (int k = 0; k < K; ++k) {
++        const int c = t + k * 512;
++        const size_t at = row * C + c;
++        float x = cv.x_bf16 ? bf(static_cast<const uint16_t*>(cv.x)[at]) : static_cast<const float*>(cv.x)[at];
++        for (int r = 1; r < cv.parts; ++r) x += static_cast<const float*>(cv.x)[at + r * cv.part_stride];
++        x = cv.round_in ? bfr(x) : x;
++        if (cv.hist) cv.hist[at] = x;
++        const float h0 = prior(c, tt - 3), h1 = prior(c, tt - 2), h2 = prior(c, tt - 1);
++        const uint16_t* wp = cv.w + static_cast<size_t>(c) * kConvTaps;  // no dyn at this call site
++        const float w0 = bf(wp[0]), w1 = bf(wp[1]), w2 = bf(wp[2]), w3 = bf(wp[3]);
++        float y = w0 * h0 + w1 * h1;
++        y += w2 * h2;
++        y += w3 * x;
++        y = (y + x) / 2.2360679774997896f;
++        const float r = (cv.base ? bf(cv.base[at]) : 0.0f) + bfr(y);
++        cv.resid[at] = r;  // the residual stream: still written for the mode-2 conv and later layers
++        resid_v[k] = r;
++        if (tt == sg.x + sg.y - 1) {  // the stream's last row: the state's last three inputs (old st read above, in order)
++            const int e = sg.x + sg.y;
++            st[c] = prior(c, e - 3);
++            st[C + c] = prior(c, e - 2);
++            st[2 * C + c] = prior(c, e - 1);
++        }
++    }
++    cl.barrier_arrive();  // waited before the first remote write, as in tf_ink2_mix_cl_c4608
++    __shared__ float sx[kN][kMixCache][kMixClT];           // source j's column t + 512 k (j = n_blocks: the partial)
++    __shared__ float sq[kMaxQueries][kMixCache][kMixClT];  // query q's column; then the mixed row h
++    __shared__ float p_ss[kN][16], p_v[kN * kMaxQueries][16], p_s[kMaxQueries][16];
++    __shared__ float rr[kN], wts[kMaxQueries][kN];
++    const int n = mx.n_blocks + 1, nq = mx.nq;
++    for (int j = 0; j < n - 1; ++j)
++#pragma unroll
++        for (int k = 0; k < K; ++k) sx[j][k][tid] = bf(mx.blocks[j][row * C + t + k * 512]);
++#pragma unroll
++    for (int k = 0; k < K; ++k) sx[n - 1][k][tid] = resid_v[k];  // the partial, straight from registers
++    for (int q = 0; q < nq; ++q)
++#pragma unroll
++        for (int k = 0; k < K; ++k) sq[q][k][tid] = mx.query[static_cast<size_t>(q) * C + t + k * 512];
++    cl.barrier_wait();
++    for (int j = 0; j < n; ++j) {  // each thread's own shared columns: no barrier before reading them
++        float ss = 0.0f;
++#pragma unroll
++        for (int k = 0; k < K; ++k) ss += sx[j][k][tid] * sx[j][k][tid];
++        clusterPut(ss, p_ss[j], cl, w);
++    }
++    cl.sync();
++    if (tid < 32)  // warp 0 takes each total's tree in turn
++        for (int j = 0; j < n; ++j) {
++            const float ss = clusterTotal(p_ss[j]);
++            if (tid == 0) rr[j] = rsqrtf(ss / C + 1e-6f);
++        }
++    __syncthreads();
++    for (int j = 0; j < n; ++j)
++        for (int q = 0; q < nq; ++q) {
++            float v = 0.0f;
++#pragma unroll
++            for (int k = 0; k < K; ++k) {
++                const float normalized = sx[j][k][tid] * rr[j];
++                v += sq[q][k][tid] * normalized;
++            }
++            clusterPut(v, p_v[j * kMaxQueries + q], cl, w);
++        }
++    cl.sync();
++    if (tid < 32)
++        for (int j = 0; j < n; ++j)
++            for (int q = 0; q < nq; ++q) {
++                const float v = clusterTotal(p_v[j * kMaxQueries + q]);
++                if (tid == 0) wts[q][j] = v * rsqrtf(static_cast<float>(C));
++            }
++    __syncthreads();
++    if (tid < nq) {
++        float* l = wts[tid];
++        float m = -INFINITY, tt2 = 0.0f;
++        for (int j = 0; j < n; ++j) m = fmaxf(m, l[j]);
++        for (int j = 0; j < n; ++j) tt2 += expf(l[j] - m);
++        for (int j = 0; j < n; ++j) l[j] = expf(l[j] - m) / tt2;
++    }
++    __syncthreads();
++    for (int q = 0; q < nq; ++q) {
++        float s = 0.0f;
++#pragma unroll
++        for (int k = 0; k < K; ++k) {
++            float h = 0.0f;
++            for (int j = 0; j < n; ++j) h += wts[q][j] * (sx[j][k][tid] * rr[j]);
++            s += h * h;
++            sq[q][k][tid] = h;  // this thread's own query column, read above: now its mixed value
++        }
++        clusterPut(s, p_s[q], cl, w);
++    }
++    cl.sync();
++    for (int q = 0; q < nq; ++q) {
++        const float r = rsqrtf(clusterTotal(p_s[q]) / C + mx.eps);
++        uint16_t* o = mx.out + (static_cast<size_t>(q) * mx.rows + row) * C;
++#pragma unroll
++        for (int k = 0; k < K; ++k) {
++            const int c = t + k * 512;
++            o[c] = tobf(bf(mx.norm[q][c]) * (sq[q][k][tid] * r));
++        }
++    }
++#endif
++}
++
+ // TF_INKLING2_MIX_PRE_C: tf_ink2_mix_rows_pre at C = 4608 (512 threads, nine columns a thread) with each column's blend
+ // kept in registers between the sum of squares and the output: the same h values and sums, half the source reads.
+ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows_pre_c(const MixArgs a, const MixPre* __restrict__ pre) {
+@@ -1690,6 +1872,54 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap_m2(const
+     q8TcCore<false, true, false, 2>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh, cap);
+ }
+ 
++// TF_INKLING2_Q8_CAP_MASK_SKIP: structured-decode head with the grammar mask. `mask_bits` points at this rank's
++// first word for the row block: row r's words start at mask_bits + r * mask_words, bit t of the word stream is
++// token t of the rank's span (the caller offsets the rank's padded-vocab span, a multiple of 32 tokens), 1 = token
++// allowed (tf_grammar_mask and lanes.zig putBits). A 16-column tile is one or two words; a CTA writes nothing when
++// every row's 16 bits are 0: the mask pass writes -inf to every masked position before the draw, so the tile's stale
++// bytes are never read (bit-exact vs computing it). Entering pdl stays first so a dependent launch is not held back.
++__device__ __forceinline__ bool q8TcCapMaskTileDead(const unsigned* __restrict__ mask_bits, int rows, int c0, int mask_words) {
++    const int w = c0 >> 5, s = c0 & 31;
++    for (int r = 0; r < rows; ++r) {
++        const size_t base = static_cast<size_t>(r) * mask_words + w;
++        const unsigned first = mask_bits[base];
++        unsigned bits;
++        if (s <= 16) {
++            bits = (first >> s) & 0xffffu;
++        } else {
++            bits = (first >> s) | (mask_bits[base + 1] << (32 - s));
++        }
++        if (bits != 0u) return false;
++    }
++    return true;
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap_masked(const uint16_t* __restrict__ x,
++                                                                               const int8_t* __restrict__ W,
++                                                                               const float* __restrict__ scale,
++                                                                               void* __restrict__ out,
++                                                                               int rows, int J, int C, float cap,
++                                                                               const unsigned* __restrict__ mask_bits,
++                                                                               int mask_words) {
++    __shared__ __align__(16) Q8TcSmem<1> sh;
++    tf_pdl::enter();
++    if (q8TcCapMaskTileDead(mask_bits, rows, static_cast<int>(blockIdx.x) * 16, mask_words)) return;
++    q8TcCore<false, true, false, 1>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh, cap);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap_masked_m2(const uint16_t* __restrict__ x,
++                                                                                 const int8_t* __restrict__ W,
++                                                                                 const float* __restrict__ scale,
++                                                                                 void* __restrict__ out,
++                                                                                 int rows, int J, int C, float cap,
++                                                                                 const unsigned* __restrict__ mask_bits,
++                                                                                 int mask_words) {
++    __shared__ __align__(16) Q8TcSmem<2> sh;
++    tf_pdl::enter();
++    if (q8TcCapMaskTileDead(mask_bits, rows, static_cast<int>(blockIdx.x) * 16, mask_words)) return;
++    q8TcCore<false, true, false, 2>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh, cap);
++}
++
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_top1_cap(
+     const uint16_t* __restrict__ x, const int8_t* __restrict__ W, const float* __restrict__ scale,
+     float* __restrict__ part_vals, uint32_t* __restrict__ part_ids, int rows, int J, int C, int real, uint32_t base,
+@@ -1899,7 +2129,7 @@ __device__ __forceinline__ void store8_bf16(uint16_t* p, const float (&v)[8]) {
+     *reinterpret_cast<uint4*>(p) = u;
+ }
+ 
+-template <int NQ>
++template <int NQ, bool REUSE = false>
+ __device__ __forceinline__ void mixPreV(const MixArgs a, const MixPre* __restrict__ pre) {
+     __shared__ float sh[32 * 4];
+     __shared__ float wts[NQ][kMaxBlocks + 1];
+@@ -1946,9 +2176,20 @@ __device__ __forceinline__ void mixPreV(const MixArgs a, const MixPre* __restric
+             float* l = wts[threadIdx.x];
+             float m = -INFINITY, t = 0.0f;
+             for (int j = 0; j < n; ++j) m = fmaxf(m, l[j]);
+-            for (int j = 0; j < n; ++j) t += expf(l[j] - m);
+-            const float inv_t = 1.0f / t;
+-            for (int j = 0; j < n; ++j) l[j] = expf(l[j] - m) * inv_t;
++            if (REUSE) {
++                // each numerator kept in l[j]: expf once a term, t summed in the same j order (the same bits)
++                for (int j = 0; j < n; ++j) {
++                    const float num = expf(l[j] - m);
++                    l[j] = num;
++                    t += num;
++                }
++                const float inv_t = 1.0f / t;
++                for (int j = 0; j < n; ++j) l[j] *= inv_t;
++            } else {
++                for (int j = 0; j < n; ++j) t += expf(l[j] - m);
++                const float inv_t = 1.0f / t;
++                for (int j = 0; j < n; ++j) l[j] = expf(l[j] - m) * inv_t;
++            }
+         }
+         __syncthreads();
+     }
+@@ -2009,6 +2250,17 @@ tf_ink2_mix_rows_pre_v3(const MixArgs a, const MixPre* __restrict__ pre) {
+     mixv::mixPreV<3>(a, pre);
+ }
+ 
++// TF_INKLING2_MIX_PRE_REUSE: v1/v3 with each softmax numerator kept through normalization (the same bits)
++extern "C" __global__ void __launch_bounds__(mixv::kThreads)
++tf_ink2_mix_rows_pre_v1r(const MixArgs a, const MixPre* __restrict__ pre) {
++    mixv::mixPreV<1, true>(a, pre);
++}
++
++extern "C" __global__ void __launch_bounds__(mixv::kThreads)
++tf_ink2_mix_rows_pre_v3r(const MixArgs a, const MixPre* __restrict__ pre) {
++    mixv::mixPreV<3, true>(a, pre);
++}
++
+ // TF_INKLING2_PREFILL_MXFP8: Blackwell cuBLASLt VEC32_UE8M0 128x4 swizzled scale layout quantizers for BF16
+ // activations and Q8 weights (E4M3 codes + UE8M0 power-of-2 scales per 32 elements).
+ namespace mxfp8q {
+@@ -2072,3 +2324,72 @@ tf_ink2_q8_to_mxfp8(const int8_t* __restrict__ codes, const float* __restrict__
+     out[off] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v * inv_s, __NV_SATFINITE, __NV_E4M3));
+     if (lane == 0) sc[mxfp8q::scale_idx(r, kg, k_groups_pad)] = e;
+ }
++
++// TF_INKLING2_ROUTE_FIXED: tf_ink2_route with C = 4608 fixed at compile time. Each lane still sums its own columns
++// (lane, lane + 32, ...) in the same order with the same multiply-add, then the same warp sum, sigmoid and last-block
++// top-K, so the scores, picks and weights are tf_ink2_route's bits. With the trip count known (144) the loop unrolls and
++// the loads issue ahead of the dependent adds; the runtime loop is one dependent 2-byte load pair per step, ~45 us a
++// call at any row count on GB10 (2026-12-04 profile: 4.1% of a one-stream decode round). Defined last: the existing
++// kernels' code is unchanged.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_route_c4608(const uint16_t* x, const uint16_t* __restrict__ W,
++                                                                     float* __restrict__ scores, int E, int C,
++                                                                     const float* __restrict__ bias, int* __restrict__ pick,
++                                                                     float* __restrict__ wts, int K, float scale,
++                                                                     unsigned* __restrict__ done) {
++    tf_pdl::enter();
++    constexpr int kC = 4608;
++    constexpr int kPer = 16;
++    (void)C;
++    const int lane = threadIdx.x & 31, j = blockIdx.y * 8 + (threadIdx.x >> 5);
++    const size_t row = blockIdx.x;
++    if (j < E) {
++        const uint16_t* xr = x + row * kC;
++        const uint16_t* wr = W + static_cast<size_t>(j) * kC;
++        float s = 0.0f;
++#pragma unroll 16
++        for (int i = 0; i < kC / 32; ++i) s += bf(xr[lane + 32 * i]) * bf(wr[lane + 32 * i]);
++        s = warpSum(s);
++        if (lane == 0) scores[row * E + j] = 1.0f / (1.0f + expf(-s));
++    }
++    __shared__ bool last;
++    __threadfence();
++    __syncthreads();
++    if (threadIdx.x == 0) last = atomicAdd(done + row, 1u) == gridDim.y - 1;
++    __syncthreads();
++    if (!last || threadIdx.x >= 32) return;
++    __threadfence();
++    const float* sr = scores + row * E;
++    float sel[kPer];
++#pragma unroll
++    for (int i = 0; i < kPer; ++i) {
++        const int e = lane + i * 32;
++        sel[i] = e < E ? __ldcg(sr + e) + bias[e] : -INFINITY;
++    }
++    float t = 0.0f, chosen = 0.0f;
++    int chosen_id = 0;
++    for (int k = 0; k < K; ++k) {
++        float v = -INFINITY;
++        int id = 0x7fffffff;
++#pragma unroll
++        for (int i = 0; i < kPer; ++i) {
++            const int e = lane + i * 32;
++            if (e < E && (sel[i] > v || (sel[i] == v && e < id))) { v = sel[i]; id = e; }
++        }
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, v, o);
++            const int oi = __shfl_xor_sync(0xffffffffu, id, o);
++            if (ov > v || (ov == v && oi < id)) { v = ov; id = oi; }
++        }
++        const float sc = __ldcg(sr + id);
++        if (lane == k) { chosen = sc; chosen_id = id; }
++        t += sc;
++#pragma unroll
++        for (int i = 0; i < kPer; ++i)
++            if (lane + i * 32 == id) sel[i] = -INFINITY;
++    }
++    if (lane < K) {
++        pick[row * K + lane] = chosen_id;
++        wts[row * K + lane] = chosen / (t + 1e-20f) * scale;
++    }
++    if (lane == 0) done[row] = 0u;
++}
+diff --git a/zig/kernels/cuda/roce_gather.cu b/zig/kernels/cuda/roce_gather.cu
+index bf7e948f7..ef06198a1 100644
+--- a/zig/kernels/cuda/roce_gather.cu
++++ b/zig/kernels/cuda/roce_gather.cu
+@@ -50,7 +50,8 @@ __device__ __forceinline__ void fence_gpu() { asm volatile("fence.sc.gpu;" ::: "
+ // in: this rank's shard (16-byte packs); out: every rank's in rank order; recv and flags: by peer number.
+ extern "C" __global__ void __launch_bounds__(512) roce_gather(
+     const uint4* __restrict__ in, uint4* __restrict__ out, int packs, int rank, char* recv, char* flags, char* send,
+-    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
++    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world,
++    int active) {
+     const int tid = threadIdx.x;
+     const int peers = world - 1;
+     uint32_t* stage = counters + 2 + klass;
+@@ -71,8 +72,8 @@ extern "C" __global__ void __launch_bounds__(512) roce_gather(
+             st_relaxed_sys(ctrl + C_SEQ, seq);
+         }
+     }
+-    if (tid < peers * n_hca) {  // 3. every peer's stripes: one thread a (peer, HCA) flag
+-        const int p = tid / n_hca, h = tid - p * n_hca;
++    if (tid < peers * active) {  // 3. every peer's stripes: one thread a (peer, stripe) flag; `n_hca` keeps its stride
++        const int p = tid / active, h = tid - p * active;
+         const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
+         uint32_t polls = 0;
+         while (ld_acquire_sys(flag) != seq) {
+@@ -170,7 +171,8 @@ __device__ __forceinline__ uint4 reduce_bf16x8(uint4 self_v, int rank, int world
+ // Safe when in == out. Bit-identical across ranks.
+ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_bf16(
+     const uint4* __restrict__ in, uint4* __restrict__ out, int packs, int rank, char* recv, char* flags, char* send,
+-    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
++    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world,
++    int active) {
+     const int tid = threadIdx.x;
+     const int peers = world - 1;
+     uint32_t* stage = counters + 2 + klass;
+@@ -191,8 +193,8 @@ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_bf16(
+             st_relaxed_sys(ctrl + C_SEQ, seq);
+         }
+     }
+-    if (tid < peers * n_hca) {
+-        const int p = tid / n_hca, h = tid - p * n_hca;
++    if (tid < peers * active) {  // the stripes this shard's size puts it on (n_hca keeps the flags' stride)
++        const int p = tid / active, h = tid - p * active;
+         const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
+         uint32_t polls = 0;
+         while (ld_acquire_sys(flag) != seq) {
+@@ -224,7 +226,8 @@ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_bf16(
+ // (8 elements per pack = 2 float4s in `in`). Safe when in == out. Bit-identical across ranks.
+ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_f32_to_bf16(
+     const float4* __restrict__ in, uint4* __restrict__ out, int packs, int rank, char* recv, char* flags, char* send,
+-    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
++    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world,
++    int active) {
+     const int tid = threadIdx.x;
+     const int peers = world - 1;
+     uint32_t* stage = counters + 2 + klass;
+@@ -247,8 +250,8 @@ extern "C" __global__ void __launch_bounds__(512) roce_allreduce_f32_to_bf16(
+             st_relaxed_sys(ctrl + C_SEQ, seq);
+         }
+     }
+-    if (tid < peers * n_hca) {
+-        const int p = tid / n_hca, h = tid - p * n_hca;
++    if (tid < peers * active) {  // the stripes this shard's size puts it on (n_hca keeps the flags' stride)
++        const int p = tid / active, h = tid - p * active;
+         const uint32_t* flag = reinterpret_cast<const uint32_t*>(flags + (((long long)slot * peers + p) * n_hca + h) * FLAG_STRIDE);
+         uint32_t polls = 0;
+         while (ld_acquire_sys(flag) != seq) {
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index a9c1f5589..0de519c5c 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -49,7 +49,8 @@ pub const Layer = struct {
+ 
+ /// A grouped projection kernel on GroupedArgs and the output columns a block covers (grid y: n / cols).
+ /// `pdl`: a dependent launch (cuLaunchKernelEx, programmatic serialization); only for a kernel that waits first.
+-pub const Proj = struct { f: Function, cols: usize, pdl: bool = false, swap: bool = false }; // swap: grid x the column block, y the item
++/// `swz`: the grid order (swzGrid); the kernel's blockIdx mapping must match it (the tf_exl3_grouped_dec_1* variants).
++pub const Proj = struct { f: Function, cols: usize, pdl: bool = false, swz: u8 = 0 };
+ 
+ /// The item plan a call takes: the family's Router, the plan buffer the caller holds, and members an item.
+ pub const Items = struct {
+@@ -309,7 +310,7 @@ pub const Experts = struct {
+         g.add(skip_a);
+         const gx: u32 = @intCast(nx);
+         const gy: u32 = @intCast(w / pg.cols);
+-        try launch_.launch(pg.f, .{ .grid = .{ .x = if (pg.swap) gy else gx, .y = if (pg.swap) gx else gy, .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pg.pdl }, s, &g);
++        try launch_.launch(pg.f, .{ .grid = swzGrid(pg.swz, gx, gy, @intCast(2 * g_sk * mtu)), .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pg.pdl }, s, &g);
+ 
+         var ep: launch_.Args = .{};
+         ep.add(sc.z);
+@@ -351,7 +352,7 @@ pub const Experts = struct {
+         dn.add(skip_a);
+         const dx: u32 = @intCast(nx);
+         const dy: u32 = @intCast(d / pd.cols);
+-        try launch_.launch(pd.f, .{ .grid = .{ .x = if (pd.swap) dy else dx, .y = if (pd.swap) dx else dy, .z = @intCast(d_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pd.pdl }, s, &dn);
++        try launch_.launch(pd.f, .{ .grid = swzGrid(pd.swz, dx, dy, @intCast(d_sk * mtu)), .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pd.pdl }, s, &dn);
+ 
+         var cb: launch_.Args = .{};
+         cb.add(sc.z);
+@@ -370,6 +371,17 @@ pub const Experts = struct {
+     }
+ };
+ 
++/// The grid a grouped decode projection launches on (`swz`, TF_INKLING2_EXL3_SWZ; the kernel maps blockIdx back to
++/// (item, block, zz) the same way): 0 the item on x and the 64-column block on y, 1 those swapped (dec_1t), 2 the
++/// block on x, zz on y, item on z (dec_1z). The same work, sums and reduction at every order (bit-exact).
++fn swzGrid(swz: u8, items: u32, blocks: u32, zz: u32) launch_.Dim3 {
++    return switch (swz) {
++        0 => .{ .x = items, .y = blocks, .z = zz },
++        1 => .{ .x = blocks, .y = items, .z = zz },
++        else => .{ .x = blocks, .y = zz, .z = items },
++    };
++}
++
+ test "the plan matches experts.py's for known shapes" {
+     try std.testing.expectEqual(@as(u32, 4), try plan(4096, 2048, true)); // GLM_GATEUP
+     try std.testing.expectEqual(@as(u32, 1), try plan(2048, 4096, false)); // GLM_DOWN
+diff --git a/zig/src/cuda/roce.zig b/zig/src/cuda/roce.zig
+index 01022ecc5..c63030b22 100644
+--- a/zig/src/cuda/roce.zig
++++ b/zig/src/cuda/roce.zig
+@@ -59,6 +59,7 @@ const Blob = extern struct {
+     n_hca: u32,
+     slot_bytes: u64,
+     max_bytes: u64, // the largest shard this rank would send this way (every rank uses the smallest)
++    one_rail: u64, // the largest shard this rank would put on one stripe (every rank uses the smallest)
+     addr: u64,
+     rkey: [verbs.max_hcas]u32,
+     mtu: [verbs.max_hcas]u32,
+@@ -98,6 +99,7 @@ pub const Gather = struct {
+     f_ar_bf16: Function,
+     f_ar_f32_bf16: Function,
+     max_bytes: usize,
++    one_rail_bytes: usize, // TF_INKLING2_ROCE_ONE_RAIL_BYTES, agreed by every rank (0: every shard on every stripe)
+     peer_addr: [max_peers]u64 = @splat(0), // by peerIndex
+     peer_rkey: [max_peers][verbs.max_hcas]u32 = @splat(@splat(0)), // by peerIndex, then stripe
+     plan: roce_pairs.Plan = .{}, // the HCA pair under each stripe to each peer, one rule on every rank (roce_pairs.zig)
+@@ -133,9 +135,11 @@ pub const Gather = struct {
+         };
+         var every = ok;
+         var caps: [max_world]u64 = undefined;
++        var rails: [max_world]u64 = undefined;
+         for (all, 0..) |b, r| {
+             if (b.ok == 0 or b.n_hca != mine.n_hca or b.slot_bytes != mine.slot_bytes) every = false;
+             caps[r] = b.max_bytes;
++            rails[r] = b.one_rail;
+         }
+         if (!every) {
+             if (ok) g.teardown();
+@@ -143,6 +147,7 @@ pub const Gather = struct {
+             return null;
+         }
+         g.max_bytes = agreedCap(caps[0..group.world]); // one cap for fits on every rank
++        g.one_rail_bytes = agreedCap(rails[0..group.world]); // one rail rule on every rank, so both peers wait alike
+         const connected = blk: {
+             g.connect(all) catch |e| {
+                 std.log.warn("RoCE all-gather: {s} ({s}); NCCL carries every gather", .{ @errorName(e), std.mem.sliceTo(&g.err, 0) });
+@@ -187,6 +192,7 @@ pub const Gather = struct {
+             return e;
+         };
+         std.log.info("RoCE all-gather: {d} ranks, {d} HCA(s), {d} stripe(s) a peer, shards up to {d} KiB by RDMA writes", .{ g.world, g.n_hca, g.plan.stripes, g.max_bytes >> 10 });
++        if (g.one_rail_bytes > 0) std.log.info("RoCE all-gather: shards up to {d} KiB a rank take one stripe (stripe 0 carries the data and its flag)", .{g.one_rail_bytes >> 10});
+         return g;
+     }
+ 
+@@ -195,7 +201,7 @@ pub const Gather = struct {
+     }
+ 
+     fn setup(g: *Gather, gpa: std.mem.Allocator, io: std.Io, d: *const Driver, rank: u8, world: u8, max_bytes: usize) !void {
+-        g.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = rank, .world = world, .layout = .of(max_bytes, world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f = undefined, .f_ar_bf16 = undefined, .f_ar_f32_bf16 = undefined, .max_bytes = max_bytes };
++        g.* = .{ .gpa = gpa, .d = d, .lib = undefined, .api = undefined, .rank = rank, .world = world, .layout = .of(max_bytes, world), .region = undefined, .region_dev = 0, .counters = undefined, .module = undefined, .f = undefined, .f_ar_bf16 = undefined, .f_ar_f32_bf16 = undefined, .max_bytes = max_bytes, .one_rail_bytes = platform.environment.read(usize, "TF_INKLING2_ROCE_ONE_RAIL_BYTES", 0) catch 0 };
+         g.lib = platform.DynLib.open("libibverbs.so.1") catch return platform.optional_libraries.unavailable(.verbs);
+         errdefer g.lib.close();
+         const info = @typeInfo(verbs.Api).@"struct";
+@@ -281,6 +287,7 @@ pub const Gather = struct {
+         b.n_hca = g.n_hca;
+         b.slot_bytes = g.layout.slot_bytes;
+         b.max_bytes = g.max_bytes;
++        b.one_rail = g.one_rail_bytes;
+         b.addr = @intFromPtr(g.region.bytes.ptr);
+         for (0..g.n_hca) |h| {
+             const x = &g.hcas[h];
+@@ -388,6 +395,8 @@ pub const Gather = struct {
+     }
+ 
+     /// One sequence's shard to every peer: a stripe at a time, then its flag on the same queue pair, so it lands after.
++    /// A shard `stripesFor` puts on one stripe writes that stripe's flag only; the flag sits at its full-stride offset
++    /// either way, so a slot's flags never move and a reused slot only ever holds older sequences.
+     fn post(g: *Gather, seq: u32, nbytes: u32) !void {
+         if (nbytes == 0 or nbytes % 16 != 0 or nbytes > g.layout.slot_bytes) {
+             g.fail("bad shard size {d} at seq {d}", .{ nbytes, seq });
+@@ -396,17 +405,18 @@ pub const Gather = struct {
+         const slot: usize = seq & 1;
+         const peers: u32 = @as(u32, g.world) - 1;
+         const base = @intFromPtr(g.region.bytes.ptr);
+-        const packs = nbytes / 16;
++        const packs = @as(usize, nbytes) / 16; // the doorbell's packs, the count both sides rule the stripes from
++        const active = stripesFor(g.plan.stripes, g.one_rail_bytes, nbytes);
+         var seq_copy: u32 = seq;
+         var offset: u64 = 0;
+-        for (0..g.plan.stripes) |s| {
++        for (0..active) |s| {
+             for (0..g.n_hca) |h| if (roce_pairs.uses(&g.plan, s, h)) while (g.hcas[h].outstanding + peers > send_depth / 4) {
+                 try g.drain(h);
+                 if (!g.running.load(.monotonic)) return error.ProxyFailed;
+             };
+-            var n = packs / g.plan.stripes;
+-            if (s < packs % g.plan.stripes) n += 1;
+-            const bytes: u32 = n * 16;
++            var n = packs / active;
++            if (s < packs % active) n += 1;
++            const bytes: u32 = @intCast(n * 16);
+             for (0..g.world) |r| if (r != g.rank) {
+                 const p = peerIndex(g.rank, r);
+                 const me = peerIndex(r, g.rank);
+@@ -475,6 +485,14 @@ pub const Gather = struct {
+         return @intCast(cap);
+     }
+ 
++    /// The stripes a shard of ``bytes`` goes on: one when TF_INKLING2_ROCE_ONE_RAIL_BYTES is set and covers it (the
++    /// payload's size alone decides, and both peers agree the setting, so the poster and the waiter pick alike; both
++    /// sides count the packs the doorbell carries). Stripe 0 carries the whole shard and its flag; the flag keeps its
++    /// full-stride offset (see ``post``).
++    fn stripesFor(stripes: usize, one_rail_bytes: usize, bytes: usize) usize {
++        return if (one_rail_bytes > 0 and stripes > 1 and bytes <= one_rail_bytes) 1 else stripes;
++    }
++
+     /// Whether a gather of ``bytes`` a rank goes this way: the size alone decides, so every rank picks the same path.
+     pub fn fits(g: *const Gather, bytes: usize) bool {
+         return bytes > 0 and bytes <= g.max_bytes and bytes % 16 == 0;
+@@ -515,8 +533,9 @@ pub const Gather = struct {
+         a.add(g.counters.ptr);
+         a.add(klass);
+         a.add(spin_limit);
+-        a.add(@as(i32, @intCast(g.plan.stripes)));
++        a.add(@as(i32, @intCast(g.plan.stripes))); // the flag stride (the plan's, whatever a shard's count)
+         a.add(@as(i32, g.world));
++        a.add(@as(i32, @intCast(stripesFor(g.plan.stripes, g.one_rail_bytes, packs * 16)))); // the stripes this shard waits on
+         try launch.launch(func, .{ .grid = .{ .x = grid }, .block = .{ .x = threads } }, .{ .handle = stream, .d = g.d }, &a);
+         g.gathers += 1;
+     }
+@@ -651,3 +670,20 @@ test "RoCE gather: four ranks' slots and flags never overlap and sit in the send
+     };
+     try std.testing.expect(@sizeOf(Blob) % 8 == 0);
+ }
++
++test "RoCE gather: a shard on one stripe keeps the flag offsets its slot had, so a reused slot is older" {
++    // the rule: off, under, at the cap, over, and a plan that already has one stripe
++    try std.testing.expectEqual(@as(usize, 2), Gather.stripesFor(2, 0, 16));
++    try std.testing.expectEqual(@as(usize, 2), Gather.stripesFor(2, 0, 4096));
++    try std.testing.expectEqual(@as(usize, 1), Gather.stripesFor(2, 1024, 16));
++    try std.testing.expectEqual(@as(usize, 1), Gather.stripesFor(2, 1024, 1024));
++    try std.testing.expectEqual(@as(usize, 2), Gather.stripesFor(2, 1024, 1040));
++    try std.testing.expectEqual(@as(usize, 1), Gather.stripesFor(1, 1024, 16));
++    // whatever the count, stripe 0's flag is at its full-stride offset, inside the flags, and apart from the other slot's
++    const l = Layout.of(64 << 10, 2);
++    for ([_]usize{ 1, 2 }) |active| for (0..active) |s| for (0..slots) |slot| {
++        const f = l.flagAt(slot, 0, s, verbs.max_hcas);
++        try std.testing.expect(f >= l.flags and f + flag_stride <= l.send);
++        try std.testing.expect(f != l.flagAt(1 - slot, 0, s, verbs.max_hcas));
++    };
++}
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 3b0b20492..052b17035 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -385,6 +385,7 @@ pub const Drafter = struct {
+     chances_on: bool = false, // TF_INKLING2_DSPARK_CHANCES: each draft's probability (logged with TF_INKLING2_VERIFY_TRACE)
+     grant: bool = false, // TF_INKLING2_DSPARK_GRANT: the depth rule prices verify rows by them (needs chances_on)
+     calib: bool = false, // TF_INKLING2_DSPARK_CALIB: a draft's chance from its p through calib_table, not p itself
++    plan_early: bool = false, // TF_INKLING2_PLAN_EARLY: split absorb steps told before this rank's passes
+     sums: u64 = 0, // fp32 [max_batch][V / 4096]: tf_ink2s_lse_part's block sums
+     chance_dev: u64 = 0, // fp32 [max_batch][block]: the walk's chances
+     step_ms: f64 = 0, // a timed block's ms / depth: the depth rule prices a drafted round by it (fixed block)
+@@ -569,6 +570,7 @@ pub const Drafter = struct {
+         x.chances_on = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_CHANCES", true);
+         x.grant = x.chances_on and try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_GRANT", true);
+         x.calib = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_CALIB", false);
++        x.plan_early = try @import("sys").environment.read(bool, "TF_INKLING2_PLAN_EARLY", false);
+         if (split == null) {
+             x.chances_on = false; // the chance kernels follow the split pick (TP=2) only
+             x.grant = false;
+@@ -1294,6 +1296,9 @@ pub const Drafter = struct {
+         const x = self(ptr);
+         var words: [follow_steps.put_ids]u32 = undefined; // split: the items the other rank absorbs alike
+         var nw: usize = 0;
++        // TF_INKLING2_PLAN_EARLY: the step goes out before this rank's passes (holdFn's order), so the broadcast
++        // overlaps the absorb instead of queueing behind it on the target's stream.
++        const early = x.plan_early and x.split != null;
+         for (items) |item| {
+             const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
+             const f = item.features;
+@@ -1302,7 +1307,6 @@ pub const Drafter = struct {
+             if (f.rows == 0) continue;
+             if (item.start + f.rows > x.context) return error.DraftContextGap;
+             if (item.start > l.end or l.end == 0) l.from = item.start; // a gap (a resumed prompt): attend from here
+-            const sl = &x.slots.items[l.slot];
+             const plen = item.stream.prompt().len;
+             const global_only = item.prompt and plen > 1025 and item.start + f.rows <= plen - 1 - 1024;
+             if (x.split != null) {
+@@ -1315,15 +1319,27 @@ pub const Drafter = struct {
+                 words[nw..][0..item_words].* = .{ @intCast(l.slot), src[0], src[1], @intCast(item.start), rows_word };
+                 nw += item_words;
+             }
+-            try x.absorbAll(sl, l.slot, f.buffer + f.offset, item.start, f.rows, global_only);
+-            if (x.debug) try x.logFeatures(f.buffer + f.offset + (f.rows - 1) * row_bytes, item.start + f.rows - 1, item.follow);
+-            if (x.chances_on and @import("lanes.zig").trace()) std.log.info("dspark absorb slot={d} rows={d}", .{ l.slot, f.rows });
+-            l.end = item.start + f.rows; // rows past a rewound end are rewritten in place
+-            l.held = 0;
+-            l.walk_ready = false;
+-            l.chance_n = 0;
++            if (!early) try x.absorbOne(item, l);
+         }
+         if (nw > 0) try x.tell(.absorb, 0, words[0..nw]);
++        if (early) for (items) |item| {
++            if (item.features.rows == 0) continue;
++            try x.absorbOne(item, x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown);
++        };
++    }
++
++    /// One item's passes into the slot's caches, then the lane's marks; its step's words do not depend on them.
++    fn absorbOne(x: *Drafter, item: dr.Absorb, l: *LaneState) !void {
++        const f = item.features;
++        const plen = item.stream.prompt().len;
++        const global_only = item.prompt and plen > 1025 and item.start + f.rows <= plen - 1 - 1024;
++        try x.absorbAll(&x.slots.items[l.slot], l.slot, f.buffer + f.offset, item.start, f.rows, global_only);
++        if (x.debug) try x.logFeatures(f.buffer + f.offset + (f.rows - 1) * row_bytes, item.start + f.rows - 1, item.follow);
++        if (x.chances_on and @import("lanes.zig").trace()) std.log.info("dspark absorb slot={d} rows={d}", .{ l.slot, f.rows });
++        l.end = item.start + f.rows; // rows past a rewound end are rewritten in place
++        l.held = 0;
++        l.walk_ready = false;
++        l.chance_n = 0;
+     }
+ 
+     /// Split: this rank's fp32 partial of `w` (its K columns) into its slot of the gather, every rank's slot
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 528cd5364..ed8b8f2cd 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -50,7 +50,7 @@ const Seq = struct { sampling: ?sampler.Sampling = null };
+ pub const Options = struct { capacity: usize, vision: ?pictures.Limits = null, sms: usize = 0, kv8: bool = false, kv4: bool = false };
+ 
+ /// A graph's key: a decode call's rows, streams, attention tiles, partial stride and head output mode.
+-const Key = struct { n: u32, ni: u32, nt: u32, stride: u32, greedy: bool = false };
++const Key = struct { n: u32, ni: u32, nt: u32, stride: u32, greedy: bool = false, masked: bool = false };
+ 
+ /// A slot's last verified window, while its rows may still be cut (keepRows): its first row in that forward, the
+ /// slot's length before it, its rows, and the forward's generation (any later forward ends the chance).
+@@ -101,6 +101,7 @@ pub const Engine = struct {
+     backup_slot: usize = 0,
+     cuts: []Cut = &.{},
+     gen: u64 = 0, // forwards so far: a cut or a tapped view is valid only within its forward's generation
++    conv_hist_skip: bool = false, // TF_INKLING2_CONV_HIST_SKIP: an all-single-row shared verify passes no conv history
+     // taps (rank 0, once prepareTaps): the last prompt call's rows, the last decode call's rows, each slot's own
+     taps_on: bool = false,
+     tap_form: fw.Taps = .{ .buf = 0 }, // TF_INKLING2_TAP48_PRENORM, TF_INKLING2_TAP_SHIFT
+@@ -139,7 +140,9 @@ pub const Engine = struct {
+         const mib = 1 << 20;
+         std.log.info("inkling2: TF_INKLING2_PDL={d}: decode kernels {s}", .{ @intFromBool(lp.pdl), if (lp.pdl) "launch dependent (griddepcontrol, the same bits)" else "launch plain" });
+         if (lp.l2_stage) std.log.info("inkling2: TF_INKLING2_L2_STAGE=1: decode stages each layer's 8-bit o and its router into L2 from the side stream (hints, the same bits)", .{});
++        if (lp.l2_batch) std.log.info("inkling2: TF_INKLING2_L2_PREFETCH_BATCH=1: the o stage's two prefetches go out as one side-stream launch, each segment capped by TF_INKLING2_L2_PREFETCH_MAX_BLOCKS (hints, the same bits)", .{});
+         std.log.info("inkling2: TF_INKLING2_MOE_PIPE={d}: {s}", .{ @intFromBool(e.m.ops.moe_pipe), if (e.m.ops.moe_pipe) "prompt experts exchanges run in row chunks beside their slot combines (the same bits)" else "prompt experts exchanges follow their slot combines" });
++        if (e.m.ops.route_c4608 != null) std.log.info("inkling2: TF_INKLING2_ROUTE_FIXED=1: fused decode routers at C = 4608 take tf_ink2_route_c4608 (the same bits)", .{});
+         if (e.m.ops.moe_half) std.log.info("inkling2: TF_INKLING2_MOE_HALF=1: prompt experts swaps run beside the combine of the rank's own rows (the same bits)", .{});
+         std.log.info("inkling2: TF_INKLING2_ROW_REDUCE={d}: {s}", .{ @intFromBool(e.m.ops.row_reduce), if (e.m.ops.row_reduce) "ordered prompt reduces own whole rows (no column split or join, the same bits)" else "ordered prompt reduces own column slices" });
+         std.log.info("inkling2: TF_INKLING2_ROUTER_TILES2={d}: {s}", .{ @intFromBool(e.m.ops.tiles2), if (e.m.ops.tiles2) "prompt rows' router row dots take tf_ink2_rowdot_tiles2 (the same bits)" else "prompt rows' router row dots take tf_ink2_rowdot_tiles" });
+@@ -154,6 +157,8 @@ pub const Engine = struct {
+         e.pass_rows = try passRows(&e.w);
+         e.tail_merge = try @import("sys").environment.read(bool, "TF_INKLING2_TAIL_MERGE", true);
+         if (e.tail_merge) std.log.info("inkling2: TF_INKLING2_TAIL_MERGE=1: a prompt whose last pass would take under {d} rows takes one grid step before it, so the last pass stays on the tiled expert kernels (its rows' bits change)", .{@import("experts.zig").prompt_from});
++        e.conv_hist_skip = try env.read(bool, "TF_INKLING2_CONV_HIST_SKIP", false);
++        if (e.conv_hist_skip) std.log.info("inkling2: TF_INKLING2_CONV_HIST_SKIP=1: a shared verify where every stream advances one row passes no conv history (those rows' hist stores are skipped; the same bits)", .{});
+         std.log.info("inkling2: TF_INKLING2_PROMPT_ROWS={d}: a prompt pass takes up to {d} rows (the cache's grid {d})", .{ e.pass_rows, e.pass_rows, prompt_rows });
+         // a prompt chunk keeps its last row's logits alone (last_logits), at row 0; the partials stay sized for
+         // prompt_rows (a wider call's deep global layers attend in query stripes, forward.stripeRows)
+@@ -522,10 +527,42 @@ pub const Engine = struct {
+             break :blk true;
+         };
+         const fused_top1 = !structured and all_greedy and e.m.ops.q8_tc and e.m.ops.q8_top1 and rows <= ops.q8_tc_rows_max and e.w.head == .q8;
++        // TF_INKLING2_Q8_CAP_MASK_SKIP: every row's mask words share one pinned buffer at a uniform stride (lanes.zig
++        // putBits), so row 0's pointer plus a stride covers the whole batch; the skip is whole-CTA and only then, so the
++        // grammar mask pass (which rewrites every masked position before the draw) still covers every skipped tile.
++        // Any part without a mask (or a non-uniform stride, or a span not 32-token aligned) falls back to the plain head.
++        var head_mask: u64 = 0;
++        var head_mask_words: usize = 0;
++        masked: {
++            if (!e.m.ops.q8_cap_mask_skip or !structured) break :masked;
++            const lo = e.w.share.vocab.lo;
++            if (lo % 32 != 0) break :masked;
++            var base: u64 = 0;
++            var words: usize = 0;
++            var row: usize = 0;
++            for (parts, 0..) |p, i| {
++                if (p.bits == 0) break :masked;
++                if (i == 0) {
++                    base = p.bits;
++                    words = p.mask_words;
++                } else if (words == 0 or p.bits != base + @as(u64, @intCast(row * words * 4)) or p.mask_words != words) break :masked;
++                row += p.ids.len;
++            }
++            if (row == 0 or words == 0) break :masked;
++            head_mask = base + @as(u64, @intCast(lo >> 5)) * 4;
++            head_mask_words = words;
++        }
+         var f = e.forward(&e.bd, e.shape_d);
+         f.decode = true;
+         f.greedy_head = fused_top1;
+-        f.hist = e.hist;
++        f.head_mask = head_mask;
++        f.head_mask_words = head_mask_words;
++        // TF_INKLING2_CONV_HIST_SKIP: when every stream advances one row (rows == parts.len) no window can be
++        // shortened, and a one-row window's only legal keep is its row, which keepRows returns before the rewind
++        // reads the history: those rows' hist stores are never read back, so pass no history (the same bits).
++        // Any window that can be shortened keeps normal history. The mode is (plan.n == plan.ni), one with the
++        // graph key, so each key's captures keep one hist mode while single-row and multi-row shapes alternate.
++        f.hist = if (e.conv_hist_skip and rows == parts.len) null else e.hist;
+         if (e.taps_on) f.taps = .{ .buf = e.taps_d.?.ptr, .prenorm48 = e.tap_form.prenorm48, .shift = e.tap_form.shift };
+         const plan = try f.stage(st, items[0..parts.len]);
+         // a window that may be cut: its slot's conv states before it (the hist keeps every row's inputs)
+@@ -540,7 +577,7 @@ pub const Engine = struct {
+             }
+         };
+         var body: Body = .{ .f = f, .st = st, .p = plan };
+-        const key: Key = .{ .n = @intCast(plan.n), .ni = @intCast(plan.ni), .nt = @intCast(plan.nt), .stride = plan.stride, .greedy = fused_top1 };
++        const key: Key = .{ .n = @intCast(plan.n), .ni = @intCast(plan.ni), .nt = @intCast(plan.nt), .stride = plan.stride, .greedy = fused_top1, .masked = head_mask != 0 };
+         const print = cuda.graph_cache.fingerprintOf(&.{ st.kc[0], e.bd.ids.ptr, e.bd.parts.o });
+         _ = try e.graphs.run(key, e.stream, print, .{ .ctx = &body, .run = Body.run });
+         e.gen += 1;
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 23ab2a4f4..709ae1983 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -33,7 +33,7 @@ const prompt128_tile = 128;
+ const Fast = struct {
+     dec: cuda.Function, // tf_exl3_grouped_dec_1: 64 columns by 16 members, tf_exl3_grouped_1's sums
+     dec_si: cuda.Function, // shared-input gate/up variant (reads x0[r / slots])
+-    dec_swap: bool = false, // TF_INKLING2_EXL3_DEC_SWAP: `dec` is tf_exl3_grouped_dec_1t (grid x the column block)
++    dec_swz: u8 = 0, // TF_INKLING2_EXL3_SWZ (unset: DEC_SWAP's value): the grid, see cuda.exl3_experts.swzGrid
+     tail_core: u32 = 0, // TF_INKLING2_EXL3_TAIL_CORE: bit 1 gate/up, bit 2 down on core's 128-column kernel above 16 rows
+     gu: [3]cuda.Function, // the softcapped gate/up prompt kernels at k2 4, 6, 8 (2, 3, 4 bits)
+     dn: [3]cuda.Function, // the down prompt kernels at k2 4, 6, 8
+@@ -46,10 +46,13 @@ const Fast = struct {
+ 
+     fn resolve(m: cuda.Module) !Fast {
+         const swap = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_SWAP", false);
++        const swz = try @import("sys").environment.read(u32, "TF_INKLING2_EXL3_SWZ", @intFromBool(swap));
++        if (swz > 2) return error.Inkling2Exl3Swz;
++        const ldg = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_LDG", false);
+         return .{
+-            .dec = try m.function(if (swap) "tf_exl3_grouped_dec_1t" else "tf_exl3_grouped_dec_1"),
+-            .dec_si = try m.function(if (swap) "tf_exl3_grouped_dec_1t_si" else "tf_exl3_grouped_dec_1_si"),
+-            .dec_swap = swap,
++            .dec = try m.function(dec_names[swz][@intFromBool(ldg)][0]),
++            .dec_si = try m.function(dec_names[swz][@intFromBool(ldg)][1]),
++            .dec_swz = @intCast(swz),
+             .tail_core = try @import("sys").environment.read(u32, "TF_INKLING2_EXL3_TAIL_CORE", 0),
+             .gu = .{ try m.function("tf_exl3_prompt_gu_capped_k4"), try m.function("tf_exl3_prompt_gu_capped_k6"), try m.function("tf_exl3_prompt_gu_capped_k8") },
+             .dn = .{ try m.function("tf_exl3_prompt_down_k4"), try m.function("tf_exl3_prompt_down_k6"), try m.function("tf_exl3_prompt_down") },
+@@ -105,6 +108,25 @@ fn promptWidth(k2: u32) ?usize {
+     };
+ }
+ 
++/// tf_exl3_grouped_dec_1's kernels by grid order (0 the item on x, 1 the block on x, 2 the block on x and zz on y),
++/// load path (1: k tiles with ld.global.nc.L1::no_allocate.v4 into the cp.async ring's slots, 0: the cp.async ring)
++/// and the shared-input gate/up variant. Every variant is dec_body's programs, k order and sums: z is bit-for-bit the
++/// default kernel's.
++const dec_names = [3][2][2][:0]const u8{
++    .{
++        .{ "tf_exl3_grouped_dec_1", "tf_exl3_grouped_dec_1_si" },
++        .{ "tf_exl3_grouped_dec_1_ldg", "tf_exl3_grouped_dec_1_ldg_si" },
++    },
++    .{
++        .{ "tf_exl3_grouped_dec_1t", "tf_exl3_grouped_dec_1t_si" },
++        .{ "tf_exl3_grouped_dec_1t_ldg", "tf_exl3_grouped_dec_1t_ldg_si" },
++    },
++    .{
++        .{ "tf_exl3_grouped_dec_1z", "tf_exl3_grouped_dec_1z_si" },
++        .{ "tf_exl3_grouped_dec_1z_ldg", "tf_exl3_grouped_dec_1z_ldg_si" },
++    },
++};
++
+ /// Whether a layer's call of `rows` rows takes the tiled prompt kernels.
+ pub fn promptable(l: ex.Layer, rows: usize) bool {
+     return rows >= prompt_from and l.codebook == .mcg and l.gu_stride == 0 and promptWidth(l.uniform_k2_gu) != null and
+@@ -341,13 +363,13 @@ pub fn runMaybeBf16(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps,
+         if (core & 1 == 0) {
+             const use_si = f.rot_rows != null and l.shared_gu_in;
+             if (use_si) it.rot_rows = f.rot_rows;
+-            it.gu = .{ .f = if (use_si) f.dec_si else f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
++            it.gu = .{ .f = if (use_si) f.dec_si else f.dec, .cols = 64, .pdl = e.pdl, .swz = f.dec_swz };
+             if (l.dims % 64 == 0) {
+                 it.g_sk_override = if (rows >= 2) 1 else if (l.dims % 128 == 0) 2 else 1;
+             }
+         }
+         // one row: core's 128-column kernel measured ahead on 3- and 4-bit downs after a 2-bit gate/up
+-        if (rows > 1 and core & 2 == 0) it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
++        if (rows > 1 and core & 2 == 0) it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swz = f.dec_swz };
+     };
+     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, try carve(l, sc, rows, true), 0, it);
+     return false;
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 268c8f14e..c3f6d9825 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -210,10 +210,13 @@ pub const Modules = struct {
+ ///   stream after each layer's experts (beside the experts' exchange, the conv and the next mix), at most half the L2.
+ /// - TF_INKLING2_L2_STAGE (default 0): decode calls stage each layer's 8-bit o (beside prep and attention) and its
+ ///   router (beside the exchange, conv and mlp mix) into L2 from the side stream: hints only, the same bits.
++/// - TF_INKLING2_L2_PREFETCH_BATCH (default 0): the o stage's two prefetches go out as one side-stream launch
++///   (ops.l2Prefetch2, which applies 0104's TF_INKLING2_L2_PREFETCH_MAX_BLOCKS cap to each segment).
+ pub const Launches = struct {
+     pdl: bool = false,
+     l2_prefetch: usize = 0, // bytes a layer's q prefetch takes at most (0: off)
+     l2_stage: bool = false, // TF_INKLING2_L2_STAGE: decode calls stage o and the router into L2 from the side stream
++    l2_batch: bool = false, // TF_INKLING2_L2_PREFETCH_BATCH: the o stage's two prefetches in one launch
+     l2: usize = 0, // the device's L2 bytes
+     persisting_l2: usize = 0, // its most L2 set-aside for persisting lines (logged; the prefetch sets none aside)
+ 
+@@ -235,6 +238,7 @@ pub const Launches = struct {
+             .pdl = sm90 and try env.read(bool, "TF_INKLING2_PDL", true),
+             .l2_prefetch = if (pf) l2 / 2 else 0,
+             .l2_stage = sm90 and try env.read(bool, "TF_INKLING2_L2_STAGE", false),
++            .l2_batch = sm90 and try env.read(bool, "TF_INKLING2_L2_PREFETCH_BATCH", false),
+             .l2 = l2,
+             .persisting_l2 = attr(d, dev, .max_persisting_l2_cache_size),
+         };
+@@ -905,6 +909,10 @@ pub const Forward = struct {
+     last_logits: bool = false, // the head on the call's last row only (a prompt chunk draws from it alone)
+     skip_logits: bool = false, // no head at all: a prompt call before the prompt's last (nothing draws from it)
+     greedy_head: bool = false, // all-greedy decode batch: fuse post-softcap tile top-1 into Q8 TC lm_head epilogue
++    /// Structured decode: pinned per-row grammar mask words for the rank's vocab span (token lo + t at word t / 32,
++    /// row r at head_mask + r * head_mask_words * 4), 0 = no mask (TF_INKLING2_Q8_CAP_MASK_SKIP). Set by the verifier.
++    head_mask: u64 = 0,
++    head_mask_words: usize = 0,
+     /// A decode call (verify windows): every projection, expert and exchange on the decode kernels at any row count,
+     /// so a window's row has the bits a lone decode row of the same token would.
+     decode: bool = false,
+@@ -1315,8 +1323,14 @@ pub const Forward = struct {
+                 .q8 => |q| {
+                     try sd.fork.record(s);
+                     try sd.stream.wait(sd.fork);
+-                    try ops.l2Prefetch(k, sd.stream, q.codes, @as(usize, q.n) * q.k);
+-                    try ops.l2Prefetch(k, sd.stream, q.scale, @as(usize, q.n) * (q.k / ops.q8_group) * 4);
++                    const codes_bytes = @as(usize, q.n) * q.k;
++                    const scale_bytes = @as(usize, q.n) * (q.k / ops.q8_group) * 4;
++                    if (f.m.launches.l2_batch) {
++                        try ops.l2Prefetch2(k, sd.stream, q.codes, codes_bytes, q.scale, scale_bytes);
++                    } else {
++                        try ops.l2Prefetch(k, sd.stream, q.codes, codes_bytes);
++                        try ops.l2Prefetch(k, sd.stream, q.scale, scale_bytes);
++                    }
+                 },
+                 else => {},
+             };
+@@ -1335,9 +1349,10 @@ pub const Forward = struct {
+                 try ops.conv(k, s, .{ .hist = histAt(hs, i, 1), .x = b.vf, .state = cv[1], .w = a.v_conv, .dyn = if (global) b.dv else 0, .heads = @intCast(f.shape.kv), .c = @intCast(kvw), .rows = @intCast(n), .mode = 0, .out = b.vraw, .segs = conv_segs, .state_stride = @intCast(3 * kvw) }, streams);
+                 try kernels.prep(&f.m.attn, s, rows, lay_i, prep, .{ b.q, b.kraw, b.vraw, b.r }, .{ a.q_scale, a.rel_scale }, b.qo, b.relo, st.cache(i));
+             }
+-            // TF_INKLING2_REL_FUSED: a sliding prompt call's attention makes its biases in the tile (the same bits);
++            // TF_INKLING2_REL_FUSED: a sliding call's attention makes its biases in the tile (the same bits);
+             // decode and verify calls keep the table (47.7 KB smem db4r lowers occupancy on small decode batches)
+-            const rp: ?[2]u64 = if (!f.decode and !global and kernels.fusesRel(&f.m.attn, st.cache(i))) .{ b.relo, a.rel_proj } else null;
++            // unless TF_INKLING2_REL_FUSED_DECODE is set (an occupancy experiment, not a default)
++            const rp: ?[2]u64 = if ((!f.decode or f.m.attn.rel_fused_decode) and !global and kernels.fusesRel(&f.m.attn, st.cache(i))) .{ b.relo, a.rel_proj } else null;
+             if (rp == null) try kernels.relTable(&f.m.attn, s, rows, b.relo, a.rel_proj, b.tab);
+             const preexp_slab: u64 = if (!f.decode and global and b.exs_body_bytes >= @as(usize, f.shape.kv) * lay_i.chunk * 256) b.exs.body else 0;
+             if (p.stripe == 0) {
+@@ -1391,11 +1406,17 @@ pub const Forward = struct {
+                 if (pre) |pp| try ops.mixPre(k, s, b.blocks + nb * n * h * 2, pp.qs[nb], pp.nq[nb], n, h, pp.store[nb]);
+                 nb += 1;
+             }
+-            try ops.conv(k, s, .{ .hist = histAt(hs, i, 2), .x = ao.x, .parts = ao.parts, .part_stride = ao.stride, .x_bf16 = @intFromBool(ao.bf16), .state = cv[2], .w = l.attn_conv, .base = if (boundary) 0 else b.x, .resid = b.resid, .round_in = @intFromBool(!ao.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 1, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams);
++            // TF_INKLING2_CONV_MIX_FUSED: one launch for the mode-1 conv and the mix (the mix's partial read of b.resid comes from registers); decode calls where every stream is one row only
++            const cva: ops.ConvArgs = .{ .hist = histAt(hs, i, 2), .x = ao.x, .parts = ao.parts, .part_stride = ao.stride, .x_bf16 = @intFromBool(ao.bf16), .state = cv[2], .w = l.attn_conv, .base = if (boundary) 0 else b.x, .resid = b.resid, .round_in = @intFromBool(!ao.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 1, .segs = conv_segs, .state_stride = @intCast(3 * h) };
+             var mm: ops.MixArgs = .{ .partial = b.resid, .query = l.mlp_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 0, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
+             for (0..nb) |j| mm.blocks[j] = b.blocks + j * n * h * 2;
+             mm.norm[0] = l.mlp_norm;
+-            try ops.mixWith(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0);
++            if (ops.convMixOk(k, cva, mm, streams)) {
++                try ops.convMix(k, s, cva, mm, streams);
++            } else {
++                try ops.conv(k, s, cva, streams);
++                try ops.mixWith(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0);
++            }
+             if (ops.routes(k, n, c.experts, h, c.topk) and n * 4 <= stage_tail) {
+                 try ops.route(k, s, b.normed, l.router, b.scores, l.bias, b.pick, b.wts, b.route_done, n, c.experts, h, c.topk, c.route_scale);
+             } else if (!f.decode and n >= 32 and k.router_gemm and f.m.bf16_gemm != null) {
+@@ -1445,6 +1466,7 @@ pub const Forward = struct {
+             } else if (pending) |cmb| (if (k.moe_half) try f.halfReduce(cmb, n, b.moe, b.ao) else try f.pipedReduce(cmb, n, b.moe, b.ao)) else try f.summed(b.moe, n, b.ao);
+             try ops.conv(k, s, .{ .hist = histAt(hs, i, 3), .x = mo.x, .parts = mo.parts, .part_stride = mo.stride, .x_bf16 = @intFromBool(mo.bf16), .state = cv[3], .w = l.mlp_conv, .resid = b.resid, .out = b.x, .round_in = @intFromBool(!mo.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 2, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams);
+         }
++        ops.l2NoteForward(); // TF_INKLING2_L2_BATCH_LOG=1: periodic launch-count totals (no-op otherwise)
+         if (f.taps) |t| if (t.prenorm48) try f.tap(t, b.x, n, tap_layers.len - 1);
+         if (f.skip_logits and f.taps == null) return; // nothing draws from this call's rows
+         var fm: ops.MixArgs = .{ .partial = b.x, .query = f.w.out_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 1, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
+@@ -1463,7 +1485,11 @@ pub const Forward = struct {
+             const real = @min(nv, @as(usize, c.real_vocab) -| f.w.share.vocab.lo);
+             try ops.q8dotTop1Cap(k, s, b.normed + hr * h * 2, f.w.head.q8, b.logits.ptr, n_head, real, f.w.share.vocab.lo, c.logit_softcap);
+         } else if (k.q8_tc and n_head <= ops.q8_tc_rows_max and f.w.head == .q8) {
+-            try ops.q8dotCap(k, s, b.normed + hr * h * 2, f.w.head.q8, b.logits.ptr, n_head, c.logit_softcap);
++            if (f.head_mask != 0 and hr == 0) {
++                try ops.q8dotCapMasked(k, s, b.normed + hr * h * 2, f.w.head.q8, b.logits.ptr, n_head, c.logit_softcap, f.head_mask, f.head_mask_words);
++            } else {
++                try ops.q8dotCap(k, s, b.normed + hr * h * 2, f.w.head.q8, b.logits.ptr, n_head, c.logit_softcap);
++            }
+         } else {
+             try f.dense(f.w.head, b.normed + hr * h * 2, n_head, b.logits.ptr, .f32);
+             try ops.softcap(k, s, b.logits.ptr, n_head * nv, c.logit_softcap);
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index 9ab56821a..1223b6921 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -158,6 +158,7 @@ pub const Kernels = struct {
+     attn_sl_prompt4: cuda.Function, // TF_INKLING2_FA2_SLIDING: single-pass FA2 sliding prompt kernel for int4 KV
+     fa2_sliding: bool = false,
+     rel_fused: bool = false, // TF_INKLING2_REL_FUSED: sliding prompt calls on int4 caches skip tf_ink2_rel_table
++    rel_fused_decode: bool = false, // TF_INKLING2_REL_FUSED_DECODE: decode sliding calls too (occupancy experiment)
+     db: Db = .auto,
+     sms: u32 = 48, // the device's multiprocessors (bf16's prefetching blocks take one each)
+     /// TF_INKLING2_PDL (Modules.load sets it): prep_conv, rel_table, attn{,8,4}, attn_db{,8,4} and merge{,4} launch
+@@ -198,6 +199,7 @@ pub const Kernels = struct {
+             .attn_sl_prompt4 = try mod.function("tf_ink2_attn_sl_prompt4"),
+             .fa2_sliding = try env.read(bool, "TF_INKLING2_FA2_SLIDING", true),
+             .rel_fused = try env.read(bool, "TF_INKLING2_REL_FUSED", true),
++            .rel_fused_decode = try env.read(bool, "TF_INKLING2_REL_FUSED_DECODE", false),
+             .db = if (db) |on| (if (on) Db.on else Db.off) else .auto,
+             .mod = mod,
+             .pmod = pmod,
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 37692a72f..8f5987f86 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -20,6 +20,13 @@ pub const MixArgs = extern struct {
+     eps: f32,
+ };
+ 
++/// ops.cu's ConvMixArgs: tf_ink2_conv_mix's argument block (TF_INKLING2_CONV_MIX_FUSED).
++pub const ConvMixArgs = extern struct {
++    conv: ConvArgs,
++    mix: MixArgs,
++    streams: i32, // segs entries; every stream has exactly one row (convMixOk checks)
++};
++
+ /// ops.cu's Q8Set, field for field: up to 5 tf_ink2_q8dot_r1_c1 calls over the same rows and C in one grid.
+ pub const Q8Set = extern struct {
+     x: [5]u64 = @splat(0),
+@@ -75,6 +82,8 @@ pub const Kernels = struct {
+     mix_cl: cuda.Function, // tf_ink2_mix_cl: tf_ink2_mix's bits from an 8-CTA cluster a row
+     mix_cluster: bool, // TF_INKLING2_MIX_CLUSTER (default on): decode rows with a query take `mix_cl`
+     mix_cl_c4608: ?cuda.Function = null, // TF_INKLING2_MIX_CL_FIXED: mix_cl with C = 4608 fixed (C = 4608 calls)
++    conv_mix: cuda.Function, // tf_ink2_conv_mix: the mode-1 conv and the mix_cl_c4608 mix in one launch
++    conv_mix_fused: bool, // TF_INKLING2_CONV_MIX_FUSED (default off): the decode call site takes the fused launch
+     mix_rows: cuda.Function,
+     mix_pre: cuda.Function, // tf_ink2_mix_pre: a completed block's rr and its later mix scores (TF_INKLING2_MIX_PRE)
+     mix_rows_pre_c: ?cuda.Function = null, // TF_INKLING2_MIX_PRE_C: mix_rows_pre at C = 4608, blends kept in registers
+@@ -96,9 +105,11 @@ pub const Kernels = struct {
+     q8dot_set: cuda.Function, // tf_ink2_q8dot_set: several 1-row q8dot calls in one grid
+     q8_tc: bool, // TF_INKLING2_Q8_TC (default on, sm_80+): single-pass Tensor Core int8 GEMM for 1..16 rows
+     q8_top1: bool, // TF_INKLING2_Q8_TOP1 (default on): fuse greedy post-softcap tile top-1 into lm_head epilogue
++    q8_cap_mask_skip: bool, // TF_INKLING2_Q8_CAP_MASK_SKIP (default off): structured-decode head tiles the grammar masks fully are not computed
+     q8_tc_bf16: [2]cuda.Function,
+     q8_tc_f32: [2]cuda.Function,
+     q8_tc_f32_cap: [2]cuda.Function,
++    q8_tc_f32_cap_masked: [2]cuda.Function, // TF_INKLING2_Q8_CAP_MASK_SKIP: tf_ink2_q8_tc_f32_cap_masked[_m2]
+     q8_tc_top1_cap: [2]cuda.Function,
+     q8_tc_set: [2]cuda.Function,
+     top1_parts: cuda.Function,
+@@ -107,6 +118,7 @@ pub const Kernels = struct {
+     q8_merge: bool, // TF_INKLING2_Q8_MERGE: a decode row's q, gate, r, k and v take q8dot_set
+     route: cuda.Function, // tf_ink2_route: rowdot's sigmoid scores and topk's picks in one launch
+     route_fused: bool, // TF_INKLING2_ROUTE_FUSED (default on): decode rows take `route`
++    route_c4608: ?cuda.Function = null, // TF_INKLING2_ROUTE_FIXED: tf_ink2_route with C = 4608 fixed (C = 4608 calls)
+     conv: cuda.Function,
+     softcap: cuda.Function,
+     top1: cuda.Function,
+@@ -118,6 +130,7 @@ pub const Kernels = struct {
+     sum_round: cuda.Function,
+     join_cols: cuda.Function,
+     l2_prefetch: cuda.Function, // tf_ink2_l2_prefetch: TF_INKLING2_L2_PREFETCH's bulk L2 prefetch of a static weight
++    l2_prefetch2: cuda.Function, // tf_ink2_l2_prefetch2: L2_STAGE's two o prefetches in one launch (L2_PREFETCH_BATCH)
+     /// TF_INKLING2_PDL (Modules.load sets it): mix, rowdot, q8dot, route and conv launch dependent (ops.cu waits first).
+     pdl: bool = false,
+ 
+@@ -142,12 +155,21 @@ pub const Kernels = struct {
+             .mix = try mod.function("tf_ink2_mix"),
+             .mix_cl = try mod.function("tf_ink2_mix_cl"),
+             .mix_cl_c4608 = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_CL_FIXED", true)) try mod.function("tf_ink2_mix_cl_c4608") else null,
++            .conv_mix = try mod.function("tf_ink2_conv_mix"),
++            .conv_mix_fused = try @import("sys").environment.read(bool, "TF_INKLING2_CONV_MIX_FUSED", false),
+             .mix_cluster = try @import("sys").environment.read(bool, "TF_INKLING2_MIX_CLUSTER", true) and try d.currentCapability() >= 90, // clusters: sm_90 on
+             .mix_rows = try mod.function("tf_ink2_mix_rows"),
+             .mix_pre = try mod.function("tf_ink2_mix_pre"),
+             .mix_rows_pre = try mod.function("tf_ink2_mix_rows_pre"),
+             .mix_rows_pre_c = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE_C", true)) try mod.function("tf_ink2_mix_rows_pre_c") else null,
+-            .mix_rows_pre_v = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE_V", true)) .{ try mod.function("tf_ink2_mix_rows_pre_v1"), try mod.function("tf_ink2_mix_rows_pre_v3") } else null,
++            .mix_rows_pre_v = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE_V", true)) blk: {
++                // TF_INKLING2_MIX_PRE_REUSE: v1r/v3r keep each softmax numerator expf(l[j] - m) (the same bits)
++                const reuse = try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE_REUSE", false);
++                const v1: [:0]const u8 = if (reuse) "tf_ink2_mix_rows_pre_v1r" else "tf_ink2_mix_rows_pre_v1";
++                const v3: [:0]const u8 = if (reuse) "tf_ink2_mix_rows_pre_v3r" else "tf_ink2_mix_rows_pre_v3";
++                const f: [2]cuda.Function = .{ try mod.function(v1), try mod.function(v3) };
++                break :blk f;
++            } else null,
+             .pre_on = try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE", true),
+             .rowdot = try mod.function("tf_ink2_rowdot"),
+             .rowdot_rows = .{ try mod.function("tf_ink2_rowdot_r8"), try mod.function("tf_ink2_rowdot_r16") },
+@@ -175,15 +197,18 @@ pub const Kernels = struct {
+             .q8dot_set = try mod.function("tf_ink2_q8dot_set"),
+             .q8_tc = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_TC", true) and try d.currentCapability() >= 80,
+             .q8_top1 = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_TOP1", true),
++            .q8_cap_mask_skip = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_CAP_MASK_SKIP", false),
+             .q8_tc_bf16 = .{ try mod.function("tf_ink2_q8_tc_bf16"), try mod.function("tf_ink2_q8_tc_bf16_m2") },
+             .q8_tc_f32 = .{ try mod.function("tf_ink2_q8_tc_f32"), try mod.function("tf_ink2_q8_tc_f32_m2") },
+             .q8_tc_f32_cap = .{ try mod.function("tf_ink2_q8_tc_f32_cap"), try mod.function("tf_ink2_q8_tc_f32_cap_m2") },
++            .q8_tc_f32_cap_masked = .{ try mod.function("tf_ink2_q8_tc_f32_cap_masked"), try mod.function("tf_ink2_q8_tc_f32_cap_masked_m2") },
+             .q8_tc_top1_cap = .{ try mod.function("tf_ink2_q8_tc_top1_cap"), try mod.function("tf_ink2_q8_tc_top1_cap_m2") },
+             .q8_tc_set = .{ try mod.function("tf_ink2_q8_tc_set"), try mod.function("tf_ink2_q8_tc_set_m2") },
+             .top1_parts = try mod.function("tf_ink2_top1_parts"),
+             .q8_merge = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_MERGE", true),
+             .route = try mod.function("tf_ink2_route"),
+             .route_fused = try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_FUSED", true),
++            .route_c4608 = if (try @import("sys").environment.read(bool, "TF_INKLING2_ROUTE_FIXED", false)) try mod.function("tf_ink2_route_c4608") else null,
+             .conv = try mod.function("tf_ink2_conv"),
+             .softcap = try mod.function("tf_ink2_softcap"),
+             .top1 = try mod.function("tf_ink2_top1"),
+@@ -195,6 +220,7 @@ pub const Kernels = struct {
+             .sum_round = try mod.function("tf_ink2_sum_round_bf16"),
+             .join_cols = try mod.function("tf_ink2_join_cols_bf16"),
+             .l2_prefetch = try mod.function("tf_ink2_l2_prefetch"),
++            .l2_prefetch2 = try mod.function("tf_ink2_l2_prefetch2"),
+         };
+     }
+ 
+@@ -277,6 +303,26 @@ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
+     try go(k.mix_rows, s, .{ .x = @intCast(m.rows) }, 512, &a);
+ }
+ 
++/// Whether the fused conv+mix launch may take this call: the decode call site's exact shape (tf_ink2_conv_mix):
++/// a mode-1 conv, no dyn weights, C = 4608, every stream one row (the per-row cluster keeps the conv's state read
++/// and write in one thread's program order), rows <= the cluster mix's, one query, bounded blocks. Anything else
++/// keeps the two launches.
++pub fn convMixOk(k: *const Kernels, c: ConvArgs, m: MixArgs, streams: usize) bool {
++    if (!k.conv_mix_fused or c.mode != 1 or c.dyn != 0 or c.c != 4608 or m.c != c.c) return false;
++    if (c.rows != m.rows or c.rows < 1 or c.rows > mix_cl_rows or m.query == 0 or m.nq < 1 or m.nq > max_queries) return false;
++    if (m.n_blocks < 0 or m.n_blocks > max_blocks) return false;
++    if (!k.mix_cluster or k.mix_cl_c4608 == null) return false;
++    if (c.segs == 0) return c.rows == 1;
++    return @as(usize, @intCast(c.rows)) == streams;
++}
++
++/// tf_ink2_conv_mix: the mode-1 conv into b.resid and the cluster mix reading it, one dependent launch.
++pub fn convMix(k: *const Kernels, s: cuda.Stream, c: ConvArgs, m: MixArgs, streams: usize) !void {
++    var a: cuda.Args = .{};
++    a.add(ConvMixArgs{ .conv = c, .mix = m, .streams = int(streams) });
++    try goDep(k, k.conv_mix, s, .{ .x = @intCast(m.rows), .y = mix_cl_ctas }, 512 / mix_cl_ctas, &a);
++}
++
+ /// out[row, j] = x[row] . w[j] over `c` (bf16 in), `j` outputs a row, bf16 or fp32 out, sigmoid when `sigmoid`.
+ pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, sigmoid: bool) !void {
+     var a: cuda.Args = .{};
+@@ -406,6 +452,21 @@ pub fn q8dotCap(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, out: u64
+     try goDep(k, k.q8_tc_f32_cap[@intFromBool(rows > 16)], s, .{ .x = @intCast((w.n + 15) / 16), .y = 1 }, 256, &a);
+ }
+ 
++/// q8dotCap with a per-row grammar mask `mask_bits` (device pointer into the pinned mask words, row r at
++/// mask_bits + r * mask_words * 4, token t's bit at word t / 32). A CTA whose 16 columns are masked out for every
++/// row writes nothing; the caller points mask_bits at this rank's span (the span's token ids are a multiple of 32,
++/// so word alignment holds) and must guarantee the grammar mask pass rewrites every masked position before the draw.
++pub fn q8dotCapMasked(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, out: u64, rows: usize, cap: f32, mask_bits: u64, mask_words: usize) !void {
++    if (rows == 0 or rows > q8_tc_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
++    var a: cuda.Args = .{};
++    for ([_]u64{ x, w.codes, w.scale, out }) |v| a.add(v);
++    for ([_]i32{ int(rows), int(w.n), int(w.k) }) |v| a.add(v);
++    a.add(cap);
++    a.add(mask_bits);
++    a.add(int(mask_words));
++    try goDep(k, k.q8_tc_f32_cap_masked[@intFromBool(rows > 16)], s, .{ .x = @intCast((w.n + 15) / 16), .y = 1 }, 256, &a);
++}
++
+ pub fn top1PartsCount(n: usize) usize {
+     return (n + 15) / 16;
+ }
+@@ -545,7 +606,9 @@ pub fn route(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, scores: u64, bia
+     a.add(int(top));
+     a.add(scale);
+     a.add(done);
+-    try goDep(k, k.route, s, .{ .x = @intCast(rows), .y = @intCast((experts + 7) / 8) }, 256, &a);
++    // TF_INKLING2_ROUTE_FIXED: C = 4608 takes the fixed-count kernel (the same bits)
++    const f = if (c == 4608) (k.route_c4608 orelse k.route) else k.route;
++    try goDep(k, f, s, .{ .x = @intCast(rows), .y = @intCast((experts + 7) / 8) }, 256, &a);
+ }
+ 
+ /// A short convolution over each of `streams` streams' rows, their states carried (ops.cu's tf_ink2_conv).
+@@ -585,6 +648,43 @@ fn l2PrefetchMaxBlocks() usize {
+     return v;
+ }
+ 
++/// TF_INKLING2_L2_PREFETCH_BATCH counters, counted only under TF_INKLING2_L2_BATCH_LOG=1 (a cached getenv read,
++/// the round_profile idiom; the fetchAdd itself is the only cost when on). They let a profiled arm confirm the
++/// o stage's launches per layer fall 4 -> 3 (o codes + o scales + router -> batched o + router) without nsys.
++var l2_batch_log_cache: ?bool = null;
++fn l2BatchLog() bool {
++    if (l2_batch_log_cache) |v| return v;
++    const v = blk: {
++        const s = std.c.getenv("TF_INKLING2_L2_BATCH_LOG") orelse break :blk false;
++        break :blk std.mem.eql(u8, std.mem.span(s), "1");
++    };
++    l2_batch_log_cache = v;
++    return v;
++}
++
++pub var l2_prefetch_launches = std.atomic.Value(u64).init(0); // every l2Prefetch/l2Prefetch2 kernel launch
++pub var l2_batch_layers = std.atomic.Value(u64).init(0); // o-stage layers seen by l2Prefetch2 (batched or fallen back)
++pub var l2_batch_fallbacks = std.atomic.Value(u64).init(0); // of those, the ones that took the two-launch fallback
++
++pub fn l2BatchLogEnabled() bool {
++    return l2BatchLog();
++}
++
++var l2_log_calls = std.atomic.Value(u64).init(0);
++
++/// Called once at the end of a forward's layer loop (forward.zig). Under TF_INKLING2_L2_BATCH_LOG=1, logs the
++/// cumulative launch/layer/fallback totals every 256 forwards: deltas between lines give launches a layer
++/// (4 with separate o+router, 3 batched, plus the q prefetch when TF_INKLING2_L2_PREFETCH=1).
++pub fn l2NoteForward() void {
++    if (!l2BatchLog()) return;
++    const c = l2_log_calls.fetchAdd(1, .monotonic) + 1;
++    if (c % 256 == 0) std.log.info("inkling2 L2 batch: {d} prefetch launches, {d} o-stage layers ({d} fallbacks), {d} forwards", .{ l2_prefetch_launches.load(.monotonic), l2_batch_layers.load(.monotonic), l2_batch_fallbacks.load(.monotonic), c });
++}
++
++fn l2CountLaunch() void {
++    if (l2BatchLog()) _ = l2_prefetch_launches.fetchAdd(1, .monotonic);
++}
++
+ /// `bytes` of a static weight at `ptr` into L2 (tf_ink2_l2_prefetch, TF_INKLING2_L2_PREFETCH): a plain launch of 16 KiB
+ /// bulk prefetches a thread, `bytes` rounded down to 16 (hints: no kernel's bits change). The grid is capped by
+ /// TF_INKLING2_L2_PREFETCH_MAX_BLOCKS (unset or 0 is 8).
+@@ -595,9 +695,40 @@ pub fn l2Prefetch(k: *const Kernels, s: cuda.Stream, ptr: u64, bytes: usize) !vo
+     a.add(@as(i64, @intCast(bytes)));
+     const threads: usize = 256;
+     const blocks = @max(1, @min(l2PrefetchMaxBlocks(), std.math.divCeil(usize, bytes, threads * 16384) catch unreachable));
++    l2CountLaunch();
+     try go(k.l2_prefetch, s, .{ .x = @intCast(blocks) }, @intCast(threads), &a);
+ }
+ 
++/// One side-stream launch prefetching two static weights into L2 (tf_ink2_l2_prefetch2,
++/// TF_INKLING2_L2_PREFETCH_BATCH): the o stage's codes and scales. The host applies 0104's cap to each segment
++/// separately (blk0/blk1 below, the same rule l2Prefetch uses) and passes the actual split to the kernel; the
++/// kernel never re-derives it. A segment under 16 bytes or misaligned falls back to the two capped l2Prefetch
++/// calls (each guards itself), so unequal segment sizes take the batched launch whenever both are eligible.
++/// Hints only: the same bits.
++pub fn l2Prefetch2(k: *const Kernels, s: cuda.Stream, ptr0: u64, bytes0: usize, ptr1: u64, bytes1: usize) !void {
++    if (l2BatchLog()) _ = l2_batch_layers.fetchAdd(1, .monotonic);
++    if (bytes0 < 16 or ptr0 % 16 != 0 or bytes1 < 16 or ptr1 % 16 != 0) {
++        if (l2BatchLog()) _ = l2_batch_fallbacks.fetchAdd(1, .monotonic);
++        try l2Prefetch(k, s, ptr0, bytes0);
++        try l2Prefetch(k, s, ptr1, bytes1);
++        return;
++    }
++    var a: cuda.Args = .{};
++    a.add(ptr0);
++    a.add(@as(i64, @intCast(bytes0)));
++    a.add(ptr1);
++    a.add(@as(i64, @intCast(bytes1)));
++    const threads: usize = 256;
++    const per = threads * 16384; // ops.cu's kPerBlock
++    const cap = l2PrefetchMaxBlocks();
++    const blk0 = @max(1, @min(cap, std.math.divCeil(usize, bytes0, per) catch unreachable));
++    const blk1 = @max(1, @min(cap, std.math.divCeil(usize, bytes1, per) catch unreachable));
++    a.add(@as(i32, @intCast(blk0)));
++    const launch_blocks = @as(u32, @intCast(blk0 + blk1));
++    l2CountLaunch();
++    try go(k.l2_prefetch2, s, .{ .x = launch_blocks }, @intCast(threads), &a);
++}
++
+ /// tanh(x / cap) * cap over `n` fp32 logits in place.
+ pub fn softcap(k: *const Kernels, s: cuda.Stream, x: u64, n: usize, cap: f32) !void {
+     var a: cuda.Args = .{};
+@@ -710,5 +841,6 @@ pub fn putWords(k: *const Kernels, s: cuda.Stream, dst: u64, n: usize, words: Wo
+ test "ops: the argument structs keep ops.cu's layouts" {
+     try std.testing.expectEqual(@as(usize, 8 * 8 + 8 + 8 + 3 * 8 + 8 + 6 * 4), @sizeOf(MixArgs));
+     try std.testing.expectEqual(@as(usize, 9 * 8 + 2 * 8 + 7 * 4 + 4), @sizeOf(ConvArgs));
++    try std.testing.expectEqual(@as(usize, @sizeOf(ConvArgs) + @sizeOf(MixArgs)), @offsetOf(ConvMixArgs, "streams"));
+     try std.testing.expectEqual(@as(usize, 32), @sizeOf(RewindSite));
+ }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 5c54e4560..c21ed6467 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -199,12 +199,15 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_ENCODE_GRAPH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: capture DSpark encodeBatch in a CUDA graph keyed by (B, local_nc, global_nc_bucket) via EncodeMeta; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DSPARK_COUPLED_SAMPLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: apply the target's keyed Gumbel-max sampling noise inside DSpark tf_ink2s_vocab8_pick for unfiltered sampled streams; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_BATCH_SAMPLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: batch all sampled streams in verifyShared into one gather, one tf_draw_rows launch and one sync; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_CONV_HIST_SKIP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a shared verify where every stream advances one row passes no conv history, skipping those rows' conv-input stores; such a round's windows' only legal keep count is one, which returns before the rewind reads the history; any window that can be shortened keeps normal history; the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_MIX_PRE_REUSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_ink2_mix_rows_pre_v1r/v3r keep each softmax numerator expf(l[j] - m) through normalization instead of evaluating it a second time, the same denominator summation order and the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_SHARD_SAMPLE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: run unfiltered keyed Gumbel-max sampling locally per TP shard and all-gather 16 B/row winners instead of 201 KB/row logits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_STRAY_CALLS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rescue stray tool-call blocks on requests with no tools into fenced code or noted text in content; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_IMPLICIT_CODE_TOOL", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: inject an implicit python tool into the prompt of no-tools requests so stray calls come back as fenced python; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DSPARK_TP2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 at two ranks: the DSpark drafter splits its heads, key heads and intermediate rows over both ranks as the target does, scores draft logits on each rank's resident head rows and picks over the ranks' (value, id) pairs; 0: rank 0 drafts alone with its own whole-vocabulary head; unset or blank is 1 at two ranks, 0 otherwise)" },
+     .{ .name = "TF_INKLING2_LINK_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: every rank logs each step rank 0 sends over the link or this rank receives: kind, ids, depth, a, slot; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_LINK_ENVELOPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: pack header + up to 80 ids into one 384-byte broadcast envelope instead of two broadcasts; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_PLAN_EARLY", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 at a split drafter: rank 0 sends each absorb step before its own absorb passes, so the broadcast overlaps them instead of queueing behind them; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_VERIFY_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each verify forward's rows, streams and ms, and each DSpark hold's; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_LONE_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a lone stream's verify window ms by its rows, for the depth rule (unset: none)" },
+     .{ .name = "TF_INKLING2_LEARN_ROW_COSTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the depth rule learns each shared round's per-row cost from the rounds it serves and prices rows with it, seeded from TF_INKLING2_SHARED_COSTS; unset or blank is 0)" },
+@@ -215,6 +218,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_TAP_SHIFT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's taps 5..41 are those layers' outputs, not their inputs; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ORDERED_EXCHANGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt-call partials meet as an ordered fp32 reduce-scatter and a bf16 all-gather; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_MIX_CLUSTER", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode rows' residual mix with a query from an 8-CTA cluster a row, the same bits; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_ROUTE_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: fused decode routers at C = 4608 take tf_ink2_route_c4608, the column loop's count fixed at compile time; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROUTE_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode rows' router scores and picks in one launch, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_DECODE_KV_CONV_PREP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: calls of up to 32 rows run the K and V short convs inside the attention prep launch, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ATTN_DB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode attention loads each next K/V tile while summing the current one, the same bits; 0: never; unset or blank: where GB10 measured faster, int4 always, fp8 on global layers, bf16 while its grid fits a block a multiprocessor)" },
+@@ -226,11 +230,14 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_CALIB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verify grants price a draft by its p's measured landing rate, Phase 13C's table, not p; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MIX_PRE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: each completed residual block's rr and later mix scores are made once, tf_ink2_mix_pre, and wide mixes read them, tf_ink2_mix_rows_pre; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_REL_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: sliding prompt calls on int4 caches make their rel biases inside attention, tf_ink2_attn_db4r, with no bias table; the same bits; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_REL_FUSED_DECODE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode sliding calls on int4 caches make their rel biases inside attention, tf_ink2_attn_db4r, with no bias table; an occupancy experiment, not a default; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_FA2_SLIDING", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: single-stream sliding prompt calls on int4 caches run single-pass FA2 with fused sink/Hadamard/gate epilogue, tf_ink2_attn_sl_prompt4; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT4_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: global int4 prompt attention runs Blackwell native FP8 E4M3 m16n8k32, tf_ink2_attn_prompt4_fp8; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT4_PREEXP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: pre-expand each 16K global int4 KV chunk once into idle expert scratch before tf_ink2_attn_prompt4_fp8_preexp; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_TAIL_CORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 3 (bit 1: grouped prompt calls above 16 rows run gate/up on core's 128-column tf_exl3_grouped_1, bit 2: down; the same z; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_EXL3_LDG", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the grouped decode kernels' k tiles load with ld.global.nc.L1::no_allocate.v4 into the cp.async ring's slots instead of cp.async; the same words, sums and k order (bit-exact); unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_EXL3_SWZ", .scope = .inkling2, .kind = .u32, .forms = "0 to 2 (the grouped decode kernels' grid: 0 the item on x and the column block on y, 1 those swapped, 2 the column block on x, zz on y and the item on z; the same work, sums and reduction a CTA (bit-exact); unset or blank is DEC_SWAP's value)" },
+     .{ .name = "TF_INKLING2_LOAD_PREFETCH", .scope = .inkling2, .kind = .u32, .min = 0, .max = 16, .forms = "0 to 16 reader threads that read each layer's and the tail's shards into page cache one layer ahead of Inkling 2's loader when TF_LOAD_PREFETCH is unset (the same bytes, no weight changes); unset or blank is 0" },
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PLAIN_WAIT", .scope = .inkling2, .kind = .u32, .forms = "a whole round count (DSpark plain_guard: plain rounds after a grant of no drafts before the first probe; each failed probe still doubles the wait up to 128; unset or 0 is the depth rule's 8)" },
+@@ -247,6 +254,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_KAPPA_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's Markov-head context at 7 rows and hidden 4608 takes tf_ink2s_kappa_r7, the row count and width fixed at compile time; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_RESNORM_PARTS_C", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's split-projection residual norm at two ranks and hidden 4608 takes tf_ink2s_resnorm_parts_c, each column kept in a register between passes; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MIX_CL_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode mixes at C = 4608 take tf_ink2_mix_cl_c4608, nine columns a thread fixed at compile time; the same bits; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_CONV_MIX_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls where every stream is one row take tf_ink2_conv_mix, the mode-1 conv fused into the residual mix; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MIX_PRE_C", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: wide mixes at C = 4608 take tf_ink2_mix_rows_pre_c, each column's blend kept in registers between the sum of squares and the output; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_MIX_PRE_V", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: wide mixes at C = 4608 and nq 1 or 3 take vectorized multi-query tf_ink2_mix_rows_pre_v1/v3; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_GEMM", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt routers with >= 32 rows use cuBLASLt BF16->F32 GEMM + tf_ink2_topk_sig; unset or blank is 1)" },
+@@ -256,14 +264,18 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_ROCE_AR_BF16", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: one-round BF16 RoCE all-reduce for o_proj and MoE down when the BF16 payload fits the RoCE buffer, outputting BF16 directly from o_proj; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_TILES2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt rows' router and conv-tap row dots take tf_ink2_rowdot_tiles2, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a decode row's 8-bit q, gate, r, k and v projections in one grid, the same bits; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_Q8_CAP_MASK_SKIP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: structured-decode head tiles fully masked by the grammar are not computed; bit-exact vs the masked baseline; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_Q8_TC", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_80: single-pass Tensor Core int8 GEMM for 1..16 decode rows and fused q/gate/r/k/v set; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_TOP1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 with Q8_TC on all-greedy verify batches: fuse post-softcap tile top-1 into lm_head epilogue and batch greedy gather; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_GLOBAL_POOL_TOKENS", .scope = .inkling2, .kind = .u32, .forms = "total pooled global KV tokens shared across all slots in 1024-token pages (int4 KV cache; 0 = legacy contiguous per-slot global KV)" },
++    .{ .name = "TF_INKLING2_L2_PREFETCH_BATCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the layer's 8-bit o codes and scales are prefetched into L2 in one side-stream launch instead of two, each segment capped by TF_INKLING2_L2_PREFETCH_MAX_BLOCKS; hints only, the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_L2_BATCH_LOG", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: count L2 prefetch launches and batched o-stage layers in ops.zig and log the totals at the end of each decode forward, e.g. to confirm 4 -> 3 launches a layer; hints and counters only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_STAGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls stage each layer's 8-bit o and its router into L2 from the side stream in windows that move little memory; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_PREFETCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls prefetch the next layer's 8-bit q weight into L2 from the side stream after each layer's experts, at most half the L2; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_PREFETCH_MAX_BLOCKS", .scope = .inkling2, .kind = .u32, .forms = "a whole block count from 0 to 4294967295 (hints only, no numeric change; 1 to 64 caps the L2 prefetch launch's grid, more clamps to 64; unset or 0 is 8)" },
+     .{ .name = "TF_INKLING2_SHARED_STREAMS", .scope = .inkling2, .kind = .u32, .max = 16, .forms = "a whole stream count from 0 to 16 (the streams one shared decode forward admits, sizing its rollback history, both full-vocabulary sampling buffers and its logits rows to that many eight-row windows; unset or 0 is 16, today's buffers)" },
+     .{ .name = "TF_INKLING2_TOPK_EXCHANGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a bounded top_k row with no nucleus or min_p cut selects each rank's local top k, all-gathers the 8 B (key, token id) candidates and draws on the union, instead of gathering 201 KB of bf16 logits a row a rank; the cuts read only those candidates, so the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_ROCE_ONE_RAIL_BYTES", .scope = .inkling2, .kind = .u32, .forms = "a whole byte count (a RoCE gather or all-reduce of at most that many bytes a rank goes on stripe 0 alone, its data and flag, instead of every stripe; the same bits; unset or 0 keeps every stripe)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_GRAPHS", .scope = .minimax_m3, .kind = .flag, .forms = "0 or 1 (1 records one-stream decode verify windows as CUDA graphs; default 0)" },
+     .{ .name = "TF_NEMOTRON_RANK", .scope = .nemotron, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index dc3811bc9..eb6130b1e 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -141,6 +141,8 @@ const valid = [_]Case{
+     .{ .name = "TF_INKLING2_VISION_SCRATCH_GROW", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_RANK", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_WORLD", .raw = "2", .n = 2 },
++    .{ .name = "TF_INKLING2_EXL3_LDG", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_EXL3_SWZ", .raw = "2", .n = 2 },
+     .{ .name = "TF_MINIMAX_WORLD", .raw = "2", .n = 2 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "0", .n = 0 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "1", .n = 1 },
+@@ -152,6 +154,12 @@ const valid = [_]Case{
+     .{ .name = "TF_ROCE_HCA", .raw = "rocep1s0f0,rocep1s0f1", .n = 2 },
+     .{ .name = "TF_ROCE_HCA", .raw = "=mlx5_0:1", .n = 1 },
+     .{ .name = "TF_DRAMA_PREFILL_ROWS", .raw = " 128 ", .n = 128 },
++    .{ .name = "TF_INKLING2_Q8_CAP_MASK_SKIP", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_Q8_CAP_MASK_SKIP", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_L2_PREFETCH_BATCH", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_L2_BATCH_LOG", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_CONV_HIST_SKIP", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_MIX_PRE_REUSE", .raw = "1", .n = 1 },
+     .{ .name = "TF_DRAMA_REFERENCE_CACHE", .raw = "0", .n = 0 },
+     .{ .name = "TF_FLASHNEXT_GROUPED_ROWS", .raw = "0", .n = 0 },
+     .{ .name = "TF_FLASHNEXT_GROUPED_ROWS", .raw = "32", .n = 32 },
+@@ -286,6 +294,8 @@ const valid = [_]Case{
+     .{ .name = "TF_DSV41_CALIB_DEEP_REPS", .raw = "1", .n = 1 },
+     .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .raw = " 600000 ", .n = 600000 },
+     .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_L2_PREFETCH_BATCH", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_L2_BATCH_LOG", .raw = "1", .n = 1 },
+ };
+ 
+ test "environment: valid forms remain raw numbers before existing consumer clamps and defaults" {

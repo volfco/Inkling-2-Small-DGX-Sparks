@@ -1,0 +1,279 @@
+From 883c032562db2977a6b5561932444617ddf01f13 Mon Sep 17 00:00:00 2001
+From: colum <git@volf.co>
+Date: Fri, 4 Dec 2026 12:54:41 -0800
+Subject: [PATCH] 0104 inkling2: fuse the residual conv into the decode mix
+
+
+Side-build fixup (2026-12-04 review): adds the missing environment.zig row for TF_INKLING2_CONV_MIX_FUSED; without it
+ops.zig's strict environment.read panics ("unregistered strict environment parser") at Kernels.load on every rank.
+---
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index b3fd8dd..7387307 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -1416,6 +1416,159 @@ extern "C" __global__ void TF_INK2_MIX_CL_DIMS __launch_bounds__(kMixClT) tf_ink
+ #endif
+ }
+ 
++// TF_INKLING2_CONV_MIX_FUSED: tf_ink2_conv's mode 1 (this call site's decode conv: no dyn, C = 4608) and
++// tf_ink2_mix_cl_c4608 in one launch. The conv's rows are separate clusters (a row a cluster, the mix's grid); the
++// conv's three-input history per row is read from x and, before a stream's first row, from the pre-call state — the
++// same values tf_ink2_conv reads. resid is written as usual (it is the residual stream) and the mix reads it from
++// registers instead of global memory. Launched only when every stream contributes exactly one row (streams == rows),
++// so the one row of a stream reads the old state and then writes the new one in the same threads: the program order
++// tf_ink2_conv gets from its single block. The same bits as the two launches back to back. Dependent launch.
++struct ConvMixArgs {
++    ConvArgs conv;
++    MixArgs mix;
++    int streams;  // segs entries; every stream has exactly one row (the launcher checks)
++};
++static_assert(offsetof(ConvMixArgs, mix) == sizeof(ConvArgs), "ConvMixArgs: ConvArgs must pack first");
++static_assert(offsetof(ConvMixArgs, streams) == sizeof(ConvArgs) + sizeof(MixArgs), "ConvMixArgs: MixArgs must pack second");
++extern "C" __global__ void TF_INK2_MIX_CL_DIMS __launch_bounds__(kMixClT) tf_ink2_conv_mix(const ConvMixArgs a) {
++#if __CUDA_ARCH__ < 900
++    __trap();
++#else
++    tf_pdl::enter();
++    const ConvArgs& cv = a.conv;
++    const MixArgs& mx = a.mix;
++    constexpr int kN = kMaxBlocks + 1;
++    constexpr int K = 9;  // C = 4608
++    const int C = mx.C;   // 4608, checked by the launcher
++    const size_t row = blockIdx.x;
++    const int tt = static_cast<int>(row);
++    const int tid = threadIdx.x;
++    auto cl = cooperative_groups::this_cluster();
++    const int t = static_cast<int>(cl.block_rank()) * kMixClT + tid, w = t >> 5;
++    // this row's stream: one row a stream (the launcher checks), so t0 == tt and tend == tt + 1
++    int4 sg = make_int4(0, cv.rows, 0, 0);
++    if (cv.segs)
++        for (int j = 0; j < a.streams; ++j) {
++            const int4 s = cv.segs[j];
++            if (tt >= s.x && tt < s.x + s.y) { sg = s; break; }
++        }
++    if (sg.y != 1) __trap();  // the launcher checks streams == rows; anything else would race the state hand-off
++    float* st = cv.state + static_cast<long long>(sg.z) * cv.state_stride;
++    const int t0 = sg.x;
++    // x(j) for the conv's history: x itself, or the pre-call state before this stream's first row
++    const auto prior = [&](int c, int j) {
++        if (j >= t0) {
++            const size_t at = static_cast<size_t>(j) * C + c;
++            float x = cv.x_bf16 ? bf(static_cast<const uint16_t*>(cv.x)[at]) : static_cast<const float*>(cv.x)[at];
++            for (int r = 1; r < cv.parts; ++r) x += static_cast<const float*>(cv.x)[at + r * cv.part_stride];
++            return cv.round_in ? bfr(x) : x;
++        }
++        return st[(j - t0 + 3) * C + c];
++    };
++    float resid_v[K];
++#pragma unroll
++    for (int k = 0; k < K; ++k) {
++        const int c = t + k * 512;
++        const size_t at = row * C + c;
++        float x = cv.x_bf16 ? bf(static_cast<const uint16_t*>(cv.x)[at]) : static_cast<const float*>(cv.x)[at];
++        for (int r = 1; r < cv.parts; ++r) x += static_cast<const float*>(cv.x)[at + r * cv.part_stride];
++        x = cv.round_in ? bfr(x) : x;
++        if (cv.hist) cv.hist[at] = x;
++        const float h0 = prior(c, tt - 3), h1 = prior(c, tt - 2), h2 = prior(c, tt - 1);
++        const uint16_t* wp = cv.w + static_cast<size_t>(c) * kConvTaps;  // no dyn at this call site
++        const float w0 = bf(wp[0]), w1 = bf(wp[1]), w2 = bf(wp[2]), w3 = bf(wp[3]);
++        float y = w0 * h0 + w1 * h1;
++        y += w2 * h2;
++        y += w3 * x;
++        y = (y + x) / 2.2360679774997896f;
++        const float r = (cv.base ? bf(cv.base[at]) : 0.0f) + bfr(y);
++        cv.resid[at] = r;  // the residual stream: still written for the mode-2 conv and later layers
++        resid_v[k] = r;
++        if (tt == sg.x + sg.y - 1) {  // the stream's last row: the state's last three inputs (old st read above, in order)
++            const int e = sg.x + sg.y;
++            st[c] = prior(c, e - 3);
++            st[C + c] = prior(c, e - 2);
++            st[2 * C + c] = prior(c, e - 1);
++        }
++    }
++    cl.barrier_arrive();  // waited before the first remote write, as in tf_ink2_mix_cl_c4608
++    __shared__ float sx[kN][kMixCache][kMixClT];           // source j's column t + 512 k (j = n_blocks: the partial)
++    __shared__ float sq[kMaxQueries][kMixCache][kMixClT];  // query q's column; then the mixed row h
++    __shared__ float p_ss[kN][16], p_v[kN * kMaxQueries][16], p_s[kMaxQueries][16];
++    __shared__ float rr[kN], wts[kMaxQueries][kN];
++    const int n = mx.n_blocks + 1, nq = mx.nq;
++    for (int j = 0; j < n - 1; ++j)
++#pragma unroll
++        for (int k = 0; k < K; ++k) sx[j][k][tid] = bf(mx.blocks[j][row * C + t + k * 512]);
++#pragma unroll
++    for (int k = 0; k < K; ++k) sx[n - 1][k][tid] = resid_v[k];  // the partial, straight from registers
++    for (int q = 0; q < nq; ++q)
++#pragma unroll
++        for (int k = 0; k < K; ++k) sq[q][k][tid] = mx.query[static_cast<size_t>(q) * C + t + k * 512];
++    cl.barrier_wait();
++    for (int j = 0; j < n; ++j) {  // each thread's own shared columns: no barrier before reading them
++        float ss = 0.0f;
++#pragma unroll
++        for (int k = 0; k < K; ++k) ss += sx[j][k][tid] * sx[j][k][tid];
++        clusterPut(ss, p_ss[j], cl, w);
++    }
++    cl.sync();
++    if (tid < 32)  // warp 0 takes each total's tree in turn
++        for (int j = 0; j < n; ++j) {
++            const float ss = clusterTotal(p_ss[j]);
++            if (tid == 0) rr[j] = rsqrtf(ss / C + 1e-6f);
++        }
++    __syncthreads();
++    for (int j = 0; j < n; ++j)
++        for (int q = 0; q < nq; ++q) {
++            float v = 0.0f;
++#pragma unroll
++            for (int k = 0; k < K; ++k) {
++                const float normalized = sx[j][k][tid] * rr[j];
++                v += sq[q][k][tid] * normalized;
++            }
++            clusterPut(v, p_v[j * kMaxQueries + q], cl, w);
++        }
++    cl.sync();
++    if (tid < 32)
++        for (int j = 0; j < n; ++j)
++            for (int q = 0; q < nq; ++q) {
++                const float v = clusterTotal(p_v[j * kMaxQueries + q]);
++                if (tid == 0) wts[q][j] = v * rsqrtf(static_cast<float>(C));
++            }
++    __syncthreads();
++    if (tid < nq) {
++        float* l = wts[tid];
++        float m = -INFINITY, tt2 = 0.0f;
++        for (int j = 0; j < n; ++j) m = fmaxf(m, l[j]);
++        for (int j = 0; j < n; ++j) tt2 += expf(l[j] - m);
++        for (int j = 0; j < n; ++j) l[j] = expf(l[j] - m) / tt2;
++    }
++    __syncthreads();
++    for (int q = 0; q < nq; ++q) {
++        float s = 0.0f;
++#pragma unroll
++        for (int k = 0; k < K; ++k) {
++            float h = 0.0f;
++            for (int j = 0; j < n; ++j) h += wts[q][j] * (sx[j][k][tid] * rr[j]);
++            s += h * h;
++            sq[q][k][tid] = h;  // this thread's own query column, read above: now its mixed value
++        }
++        clusterPut(s, p_s[q], cl, w);
++    }
++    cl.sync();
++    for (int q = 0; q < nq; ++q) {
++        const float r = rsqrtf(clusterTotal(p_s[q]) / C + mx.eps);
++        uint16_t* o = mx.out + (static_cast<size_t>(q) * mx.rows + row) * C;
++#pragma unroll
++        for (int k = 0; k < K; ++k) {
++            const int c = t + k * 512;
++            o[c] = tobf(bf(mx.norm[q][c]) * (sq[q][k][tid] * r));
++        }
++    }
++#endif
++}
++
+ // TF_INKLING2_MIX_PRE_C: tf_ink2_mix_rows_pre at C = 4608 (512 threads, nine columns a thread) with each column's blend
+ // kept in registers between the sum of squares and the output: the same h values and sums, half the source reads.
+ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows_pre_c(const MixArgs a, const MixPre* __restrict__ pre) {
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 9ea12aa..f4b971a 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1416,11 +1416,17 @@ pub const Forward = struct {
+                 if (pre) |pp| try ops.mixPre(k, s, b.blocks + nb * n * h * 2, pp.qs[nb], pp.nq[nb], n, h, pp.store[nb]);
+                 nb += 1;
+             }
+-            try ops.conv(k, s, .{ .hist = histAt(hs, i, 2), .x = ao.x, .parts = ao.parts, .part_stride = ao.stride, .x_bf16 = @intFromBool(ao.bf16), .state = cv[2], .w = l.attn_conv, .base = if (boundary) 0 else b.x, .resid = b.resid, .round_in = @intFromBool(!ao.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 1, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams);
++            // TF_INKLING2_CONV_MIX_FUSED: one launch for the mode-1 conv and the mix (the mix's partial read of b.resid comes from registers); decode calls where every stream is one row only
++            const cva: ops.ConvArgs = .{ .hist = histAt(hs, i, 2), .x = ao.x, .parts = ao.parts, .part_stride = ao.stride, .x_bf16 = @intFromBool(ao.bf16), .state = cv[2], .w = l.attn_conv, .base = if (boundary) 0 else b.x, .resid = b.resid, .round_in = @intFromBool(!ao.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 1, .segs = conv_segs, .state_stride = @intCast(3 * h) };
+             var mm: ops.MixArgs = .{ .partial = b.resid, .query = l.mlp_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 0, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
+             for (0..nb) |j| mm.blocks[j] = b.blocks + j * n * h * 2;
+             mm.norm[0] = l.mlp_norm;
+-            try ops.mixWith(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0);
++            if (ops.convMixOk(k, cva, mm, streams)) {
++                try ops.convMix(k, s, cva, mm, streams);
++            } else {
++                try ops.conv(k, s, cva, streams);
++                try ops.mixWith(k, s, mm, if (pre) |pp| pp.at(i, 1) else 0);
++            }
+             if (ops.routes(k, n, c.experts, h, c.topk) and n * 4 <= stage_tail) {
+                 try ops.route(k, s, b.normed, l.router, b.scores, l.bias, b.pick, b.wts, b.route_done, n, c.experts, h, c.topk, c.route_scale);
+             } else if (!f.decode and n >= 32 and k.router_gemm and f.m.bf16_gemm != null) {
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 1a498fd..36951a1 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -20,6 +20,13 @@ pub const MixArgs = extern struct {
+     eps: f32,
+ };
+ 
++/// ops.cu's ConvMixArgs: tf_ink2_conv_mix's argument block (TF_INKLING2_CONV_MIX_FUSED).
++pub const ConvMixArgs = extern struct {
++    conv: ConvArgs,
++    mix: MixArgs,
++    streams: i32, // segs entries; every stream has exactly one row (convMixOk checks)
++};
++
+ /// ops.cu's Q8Set, field for field: up to 5 tf_ink2_q8dot_r1_c1 calls over the same rows and C in one grid.
+ pub const Q8Set = extern struct {
+     x: [5]u64 = @splat(0),
+@@ -75,6 +82,8 @@ pub const Kernels = struct {
+     mix_cl: cuda.Function, // tf_ink2_mix_cl: tf_ink2_mix's bits from an 8-CTA cluster a row
+     mix_cluster: bool, // TF_INKLING2_MIX_CLUSTER (default on): decode rows with a query take `mix_cl`
+     mix_cl_c4608: ?cuda.Function = null, // TF_INKLING2_MIX_CL_FIXED: mix_cl with C = 4608 fixed (C = 4608 calls)
++    conv_mix: cuda.Function, // tf_ink2_conv_mix: the mode-1 conv and the mix_cl_c4608 mix in one launch
++    conv_mix_fused: bool, // TF_INKLING2_CONV_MIX_FUSED (default off): the decode call site takes the fused launch
+     mix_rows: cuda.Function,
+     mix_pre: cuda.Function, // tf_ink2_mix_pre: a completed block's rr and its later mix scores (TF_INKLING2_MIX_PRE)
+     mix_rows_pre_c: ?cuda.Function = null, // TF_INKLING2_MIX_PRE_C: mix_rows_pre at C = 4608, blends kept in registers
+@@ -145,6 +154,8 @@ pub const Kernels = struct {
+             .mix = try mod.function("tf_ink2_mix"),
+             .mix_cl = try mod.function("tf_ink2_mix_cl"),
+             .mix_cl_c4608 = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_CL_FIXED", true)) try mod.function("tf_ink2_mix_cl_c4608") else null,
++            .conv_mix = try mod.function("tf_ink2_conv_mix"),
++            .conv_mix_fused = try @import("sys").environment.read(bool, "TF_INKLING2_CONV_MIX_FUSED", false),
+             .mix_cluster = try @import("sys").environment.read(bool, "TF_INKLING2_MIX_CLUSTER", true) and try d.currentCapability() >= 90, // clusters: sm_90 on
+             .mix_rows = try mod.function("tf_ink2_mix_rows"),
+             .mix_pre = try mod.function("tf_ink2_mix_pre"),
+@@ -283,6 +294,26 @@ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
+     try go(k.mix_rows, s, .{ .x = @intCast(m.rows) }, 512, &a);
+ }
+ 
++/// Whether the fused conv+mix launch may take this call: the decode call site's exact shape (tf_ink2_conv_mix):
++/// a mode-1 conv, no dyn weights, C = 4608, every stream one row (the per-row cluster keeps the conv's state read
++/// and write in one thread's program order), rows <= the cluster mix's, one query, bounded blocks. Anything else
++/// keeps the two launches.
++pub fn convMixOk(k: *const Kernels, c: ConvArgs, m: MixArgs, streams: usize) bool {
++    if (!k.conv_mix_fused or c.mode != 1 or c.dyn != 0 or c.c != 4608 or m.c != c.c) return false;
++    if (c.rows != m.rows or c.rows < 1 or c.rows > mix_cl_rows or m.query == 0 or m.nq < 1 or m.nq > max_queries) return false;
++    if (m.n_blocks < 0 or m.n_blocks > max_blocks) return false;
++    if (!k.mix_cluster or k.mix_cl_c4608 == null) return false;
++    if (c.segs == 0) return c.rows == 1;
++    return @as(usize, @intCast(c.rows)) == streams;
++}
++
++/// tf_ink2_conv_mix: the mode-1 conv into b.resid and the cluster mix reading it, one dependent launch.
++pub fn convMix(k: *const Kernels, s: cuda.Stream, c: ConvArgs, m: MixArgs, streams: usize) !void {
++    var a: cuda.Args = .{};
++    a.add(ConvMixArgs{ .conv = c, .mix = m, .streams = int(streams) });
++    try goDep(k, k.conv_mix, s, .{ .x = @intCast(m.rows), .y = mix_cl_ctas }, 512 / mix_cl_ctas, &a);
++}
++
+ /// out[row, j] = x[row] . w[j] over `c` (bf16 in), `j` outputs a row, bf16 or fp32 out, sigmoid when `sigmoid`.
+ pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, sigmoid: bool) !void {
+     var a: cuda.Args = .{};
+@@ -752,5 +783,6 @@ pub fn putWords(k: *const Kernels, s: cuda.Stream, dst: u64, n: usize, words: Wo
+ test "ops: the argument structs keep ops.cu's layouts" {
+     try std.testing.expectEqual(@as(usize, 8 * 8 + 8 + 8 + 3 * 8 + 8 + 6 * 4), @sizeOf(MixArgs));
+     try std.testing.expectEqual(@as(usize, 9 * 8 + 2 * 8 + 7 * 4 + 4), @sizeOf(ConvArgs));
++    try std.testing.expectEqual(@as(usize, @sizeOf(ConvArgs) + @sizeOf(MixArgs)), @offsetOf(ConvMixArgs, "streams"));
+     try std.testing.expectEqual(@as(usize, 32), @sizeOf(RewindSite));
+ }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 9d78c5d..876b6e1 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -246,6 +246,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_KAPPA_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's Markov-head context at 7 rows and hidden 4608 takes tf_ink2s_kappa_r7, the row count and width fixed at compile time; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_RESNORM_PARTS_C", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark's split-projection residual norm at two ranks and hidden 4608 takes tf_ink2s_resnorm_parts_c, each column kept in a register between passes; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MIX_CL_FIXED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode mixes at C = 4608 take tf_ink2_mix_cl_c4608, nine columns a thread fixed at compile time; the same bits; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_CONV_MIX_FUSED", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls where every stream is one row take tf_ink2_conv_mix, the mode-1 conv fused into the residual mix; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MIX_PRE_C", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: wide mixes at C = 4608 take tf_ink2_mix_rows_pre_c, each column's blend kept in registers between the sum of squares and the output; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_MIX_PRE_V", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: wide mixes at C = 4608 and nq 1 or 3 take vectorized multi-query tf_ink2_mix_rows_pre_v1/v3; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_GEMM", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt routers with >= 32 rows use cuBLASLt BF16->F32 GEMM + tf_ink2_topk_sig; unset or blank is 1)" },

@@ -1,0 +1,20 @@
+# tf-cuda-test attn_rows fix for 0140 RoCE rail ladder (Job L, 2026-12-09).
+# Test-only: contract_inkling2_attn_rows.zig:311 was stale vs kernels.attend's 15th arg
+# `rel: ?[2]u64` (added by production series 6da92592d for TF_INKLING2_REL_FUSED: a sliding
+# call's rel rows + rel_logits_proj when fusesRel, else null = use the precomputed bias table).
+# This rig runs the bf16 cache + precomputed tab path in every branch (Cache{.k,.v} only,
+# tab is filled by fillAll), so null is the faithful value -- same as kernels_test.zig/loop_engine.
+# Base: 3d6eb65f8 (production engine: 6da92592d + 0121 0129 0133 0139). Diff vs that base, test file only.
+diff --git a/zig/tests/cuda/contract_inkling2_attn_rows.zig b/zig/tests/cuda/contract_inkling2_attn_rows.zig
+index ad95cb5de..c55295ceb 100644
+--- a/zig/tests/cuda/contract_inkling2_attn_rows.zig
++++ b/zig/tests/cuda/contract_inkling2_attn_rows.zig
+@@ -308,7 +308,7 @@ pub const Attn = struct {
+             .fold => r.streams = 2, // the dispatcher's multi-stream branch: a block a chunk, its sub-chunks folded in order
+             .split => slots = self.shape.rows * heads * stride * K.subs,
+         }
+-        try K.attend(self.k, self.rig.s, r, self.layer, stride, slots, q, .{ .k = d.kc, .v = d.vc }, tab, d.po, d.pml, sink, d.gate, out);
++        try K.attend(self.k, self.rig.s, r, self.layer, stride, slots, q, .{ .k = d.kc, .v = d.vc }, tab, d.po, d.pml, sink, d.gate, out, null);
+     }
+ 
+     pub fn run(self: *Attn) !void {

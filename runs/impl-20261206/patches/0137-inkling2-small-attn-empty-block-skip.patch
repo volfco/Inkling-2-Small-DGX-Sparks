@@ -1,0 +1,488 @@
+From 3db666702045cdaa5bdca4403eb9294747a719b2 Mon Sep 17 00:00:00 2001
+From: colum <noreply@localhost>
+Date: Sun, 6 Dec 2026 20:02:10 -0800
+Subject: [PATCH] 0137 inkling2: TF_INKLING2_ATTN_WORK launches only the global
+ attention blocks that hold keys
+
+A global layer's grid takes one chunk count for the whole call, from the
+latest row any segment reaches (forward.zig stride(Plan.last)): the split path
+launches n_tiles x kv_heads x stride*subs (kernels.attend, z = slots_rh) and the
+prompt path n_prompt_blocks x kv_heads x stride. Every block past a tile's own
+last key returns at once (attention.cu attnTile: b_lo > tile_hi; promptTile
+the same), so a call pays dispatch for blocks with no keys: a shared verify round
+of four streams whose next rows stand at 131072 and 3 x 2048 launches 2304 blocks
+a global layer (4 tiles x 4 key heads x slots_rh 144) and 552 hold keys, against
+2064 of 2304 for four equal 128K streams; and, on a prompt under 16K rows, 4 of every 5
+z-blocks of every global tile (stride floors at the sliding layers' 5 chunks
+while the tiles need chunk 0 only: 3072 of 3840 empty for a 4096-row prompt),
+which is 44% of a striped 128K prompt's blocks summed over its 32 stripes (87%
+in stripe 0).
+
+TF_INKLING2_ATTN_WORK=1 (default 0) launches just the blocks that hold keys:
+
+- split path (kernels.attn_work, `stage`): the call's blocks are listed as
+  (tile, sub-chunk) entries in the staged ids buffer (kernels.Work), and
+  tf_ink2_attn{,8,4}/tf_ink2_attn_db{,8,4} take that list as a last argument
+  (attention.cu attnTile: work, null = blockIdx maps as before). The grid is
+  (work blocks, kv_heads, 1). The engine's graph key carries the count: a
+  replayed graph must re-launch the grid it captured.
+- prompt path: the z grid is the call's own last chunk (a query stripe's, for a
+  striped call) instead of the call's stride, which for stripes aligned to the
+  16K chunk is every block the call would have launched with no keys.
+
+Bit-expectation: bit-exact. A listed block computes the same keys in the same
+order as the block the old grid launched it as (same (tile, sub-chunk), same
+per-row fold order); the partial slots are unchanged, and mergeRow reads only
+sub-chunks up to each row's own position, so never-launched slots are never
+read. Dropped blocks wrote nothing (they returned before their store).
+
+Flag semantics: TF_INKLING2_ATTN_WORK, read in Kernels.load like
+TF_INKLING2_REL_FUSED; default 0 keeps today's grids and mappings block for
+block. The index prefetch heuristic sees the compacted grid (int4 and fp8
+global layers take the prefetching kernels either way).
+---
+---
+ zig/kernels/cuda/inkling2/attention.cu | 41 +++++++++------
+ zig/src/families/inkling2/engine.zig   |  5 +-
+ zig/src/families/inkling2/forward.zig  | 72 +++++++++++++++++++++-----
+ zig/src/families/inkling2/kernels.zig  | 33 +++++++++---
+ zig/src/platform/environment.zig       |  1 +
+ 5 files changed, 111 insertions(+), 41 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/attention.cu b/zig/kernels/cuda/inkling2/attention.cu
+index 1b222decd..5ff62104d 100644
+--- a/zig/kernels/cuda/inkling2/attention.cu
++++ b/zig/kernels/cuda/inkling2/attention.cu
+@@ -345,6 +345,8 @@ __device__ __forceinline__ float scaled(float o, float a, float p, float b) {
+ }
+ 
+ // 64 (row, head) pairs of a key head over a block's keys (FOLD: a global chunk, split: a sub-chunk, else a chunk).
++// work: a split call's compact block list, blockIdx.x a (tile, sub-chunk) entry (none: blockIdx.x is the tile and
++// blockIdx.z the sub-chunk of the call's longest position, whose blocks past a tile's own keys return at once).
+ // DB (TF_INKLING2_ATTN_DB): each next K/V tile's loads in flight while the current one is summed; the same tiles,
+ // values and sums in the same order as the synchronous loads, so the same bits.
+ // REL (TF_INKLING2_REL_FUSED, int4 DB sliding prompt calls): no bias table. Each 64-key tile's biases are made in
+@@ -365,8 +367,9 @@ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+                                          const uint16_t* rel = nullptr, const uint16_t* proj = nullptr,
+                                          uint16_t (*rs)[kRel + 2] = nullptr, uint16_t (*ps)[kRelSpan] = nullptr,
+                                          uint16_t (*bs)[kKeys + 2] = nullptr, const int* __restrict__ pt = nullptr,
+-                                         int max_pages = 0) {
+-    const int2 tile = tiles[blockIdx.x];
++                                         int max_pages = 0, const int2* __restrict__ work = nullptr) {
++    const int2 w = work ? work[blockIdx.x] : make_int2(static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.z));
++    const int2 tile = tiles[w.x];
+     const Seg s = segs[tile.x];
+     const int group = heads / kv_heads;
+     const int total = s.n * group;
+@@ -379,10 +382,10 @@ __device__ __forceinline__ void attnTile(const uint16_t* q, const uint16_t* kc,
+     // sliding layers count chunks from the tile's first key and store them from each row's first chunk
+     int c, sub = 0;
+     if (split) {
+-        c = c0 + static_cast<int>(blockIdx.z) / subs;
+-        sub = static_cast<int>(blockIdx.z) % subs;
++        c = c0 + w.y / subs;
++        sub = w.y % subs;
+     } else {
+-        c = (window > 0 ? tile_lo / chunk : c0) + static_cast<int>(blockIdx.z);
++        c = (window > 0 ? tile_lo / chunk : c0) + w.y;
+     }
+     const int b_lo = c * chunk + sub * kSub, b_hi = b_lo + (split ? kSub : chunk) - 1;
+     if (b_lo > tile_hi || b_hi < tile_lo) return;
+@@ -685,13 +688,14 @@ extern "C" __global__ void __launch_bounds__(128)
+     tf_ink2_attn(const uint16_t* q, const uint16_t* kc, const uint16_t* vc,
+                  const uint16_t* tab, const Seg* segs, const int2* tiles,
+                  float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+-                 int window, int chunk, int c0, int chunks, float scale, int split) {
++                 int window, int chunk, int c0, int chunks, float scale, int split, const int2* __restrict__ work) {
+     using namespace ink2;
+     tf_pdl::enter();
+     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+     attnTile<false, false>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0,
+-                           chunks, scale, split, ks, vs, nullptr, nullptr);
++                           chunks, scale, split, ks, vs, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
++                           nullptr, nullptr, nullptr, 0, work);
+ }
+ 
+ // tf_ink2_attn over fp8 caches.
+@@ -700,13 +704,14 @@ extern "C" __global__ void __launch_bounds__(128)
+                   const uint16_t* tab, const Seg* segs, const int2* tiles,
+                   float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+                   int window, int chunk, int c0, int chunks, float scale, int split, const float* ksc,
+-                  const float* vsc) {
++                  const float* vsc, const int2* __restrict__ work) {
+     using namespace ink2;
+     tf_pdl::enter();
+     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+     attnTile<false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0,
+-                          chunks, scale, split, ks, vs, ksc, vsc);
++                          chunks, scale, split, ks, vs, ksc, vsc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
++                          nullptr, nullptr, 0, work);
+ }
+ 
+ // tf_ink2_attn over int4 caches (q and the partials in the rotated basis).
+@@ -715,14 +720,14 @@ extern "C" __global__ void __launch_bounds__(128)
+                   const uint16_t* tab, const Seg* segs, const int2* tiles,
+                   float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+                   int window, int chunk, int c0, int chunks, float scale, int split, const __half* ksc,
+-                  const __half* vsc, const int* pt, int max_pages) {
++                  const __half* vsc, const int* pt, int max_pages, const int2* __restrict__ work) {
+     using namespace ink2;
+     tf_pdl::enter();
+     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+     attnTile<false, false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk,
+                                  c0, chunks, scale, split, ks, vs, nullptr, nullptr, ksc, vsc, nullptr, nullptr,
+-                                 nullptr, nullptr, nullptr, pt, max_pages);
++                                 nullptr, nullptr, nullptr, pt, max_pages, work);
+ }
+ 
+ // tf_ink2_attn{,8,4} with each next K/V tile's loads in flight while the current one is summed (TF_INKLING2_ATTN_DB):
+@@ -732,13 +737,14 @@ extern "C" __global__ void __launch_bounds__(128)
+     tf_ink2_attn_db(const uint16_t* q, const uint16_t* kc, const uint16_t* vc,
+                     const uint16_t* tab, const Seg* segs, const int2* tiles,
+                     float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+-                    int window, int chunk, int c0, int chunks, float scale, int split) {
++                    int window, int chunk, int c0, int chunks, float scale, int split, const int2* __restrict__ work) {
+     using namespace ink2;
+     tf_pdl::enter();
+     extern __shared__ __align__(16) uint16_t dsm[];
+     attnTile<false, false, false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window,
+                                         chunk, c0, chunks, scale, split, dsm, dsm + 2 * kKeys * kPad, nullptr,
+-                                        nullptr);
++                                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
++                                        0, work);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128)
+@@ -746,13 +752,14 @@ extern "C" __global__ void __launch_bounds__(128)
+                      const uint16_t* tab, const Seg* segs, const int2* tiles,
+                      float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+                      int window, int chunk, int c0, int chunks, float scale, int split, const float* ksc,
+-                     const float* vsc) {
++                     const float* vsc, const int2* __restrict__ work) {
+     using namespace ink2;
+     tf_pdl::enter();
+     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+     attnTile<false, true, false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window,
+-                                       chunk, c0, chunks, scale, split, ks, vs, ksc, vsc);
++                                       chunk, c0, chunks, scale, split, ks, vs, ksc, vsc, nullptr, nullptr, nullptr,
++                                       nullptr, nullptr, nullptr, nullptr, nullptr, 0, work);
+ }
+ 
+ extern "C" __global__ void __launch_bounds__(128)
+@@ -760,14 +767,14 @@ extern "C" __global__ void __launch_bounds__(128)
+                      const uint16_t* tab, const Seg* segs, const int2* tiles,
+                      float* __restrict__ part_o, float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
+                      int window, int chunk, int c0, int chunks, float scale, int split,
+-                     const __half* ksc, const __half* vsc, const int* pt, int max_pages) {
++                     const __half* ksc, const __half* vsc, const int* pt, int max_pages, const int2* __restrict__ work) {
+     using namespace ink2;
+     tf_pdl::enter();
+     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
+     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
+     attnTile<false, false, true, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window,
+                                        chunk, c0, chunks, scale, split, ks, vs, nullptr, nullptr, ksc, vsc, nullptr,
+-                                       nullptr, nullptr, nullptr, nullptr, pt, max_pages);
++                                       nullptr, nullptr, nullptr, nullptr, pt, max_pages, work);
+ }
+ 
+ // tf_ink2_attn_db4 for sliding prompt calls without a bias table (TF_INKLING2_REL_FUSED): rel [rows x heads][16] and
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 3def7dc26..15f5f1d6d 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -50,7 +50,8 @@ const Seq = struct { sampling: ?sampler.Sampling = null };
+ pub const Options = struct { capacity: usize, vision: ?pictures.Limits = null, sms: usize = 0, kv8: bool = false, kv4: bool = false };
+ 
+ /// A graph's key: a decode call's rows, streams, attention tiles, partial stride and head output mode.
+-const Key = struct { n: u32, ni: u32, nt: u32, stride: u32, greedy: bool = false };
++// `work` (TF_INKLING2_ATTN_WORK): a split call's listed blocks are its attention grid, so a graph replays by them.
++const Key = struct { n: u32, ni: u32, nt: u32, stride: u32, greedy: bool = false, work: u32 = 0 };
+ 
+ /// A slot's last verified window, while its rows may still be cut (keepRows): its first row in that forward, the
+ /// slot's length before it, its rows, and the forward's generation (any later forward ends the chance).
+@@ -568,7 +569,7 @@ pub const Engine = struct {
+             }
+         };
+         var body: Body = .{ .f = f, .st = st, .p = plan };
+-        const key: Key = .{ .n = @intCast(plan.n), .ni = @intCast(plan.ni), .nt = @intCast(plan.nt), .stride = plan.stride, .greedy = fused_top1 };
++        const key: Key = .{ .n = @intCast(plan.n), .ni = @intCast(plan.ni), .nt = @intCast(plan.nt), .stride = plan.stride, .greedy = fused_top1, .work = plan.work };
+         const print = cuda.graph_cache.fingerprintOf(&.{ st.kc[0], e.bd.ids.ptr, e.bd.parts.o });
+         _ = try e.graphs.run(key, e.stream, print, .{ .ctx = &body, .run = Body.run });
+         e.gen += 1;
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 22d1ebbaf..d63ba0e72 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -814,7 +814,7 @@ pub const Buffers = struct {
+                 return alloc(dd, &bb.bufs, bb.gpa, bytes);
+             }
+         }.f;
+-        const staged = stageBytes(n, max_items, kernels.tileCount(n, c.group()) + max_items);
++        const staged = stageBytes(n, max_items, kernels.tileCount(n, c.group()) + max_items, worksCap(c, s));
+         b.ids = try Buf.alloc(d, staged);
+         try b.ids.fill8(0, null);
+         b.route_done = b.ids.ptr + staged - stage_tail;
+@@ -934,23 +934,40 @@ const Swap = struct {
+ };
+ 
+ /// Where a call's staged words sit in Buffers.ids: ids, pos, seg_of (int32 a row), then segments and tiles.
+-/// `ns` stripe segments (a striped call's global query stripes) follow the tiles.
+-const Layout = struct { segs: [2]usize, conv: usize, tiles: usize, stripes: usize, end: usize };
++/// `nw` work entries (a split call's blocks, TF_INKLING2_ATTN_WORK) and `ns` stripe segments (a striped call's
++/// global query stripes) follow the tiles.
++const Layout = struct { segs: [2]usize, conv: usize, tiles: usize, work: usize, stripes: usize, end: usize };
+ 
+-fn layout(n: usize, ni: usize, nt: usize, ns: usize) Layout {
++fn layout(n: usize, ni: usize, nt: usize, nw: usize, ns: usize) Layout {
+     const at0 = std.mem.alignForward(usize, n * 12, 16);
+     const seg = ni * @sizeOf(kernels.Seg);
+     const tiles = at0 + 2 * seg + ni * 16;
+-    const stripes = tiles + nt * @sizeOf(kernels.Tile);
+-    return .{ .segs = .{ at0, at0 + seg }, .conv = at0 + 2 * seg, .tiles = tiles, .stripes = stripes, .end = stripes + ns * @sizeOf(kernels.Seg) };
++    const work = tiles + nt * @sizeOf(kernels.Tile);
++    const stripes = work + nw * @sizeOf(kernels.Work);
++    return .{ .segs = .{ at0, at0 + seg }, .conv = at0 + 2 * seg, .tiles = tiles, .work = work, .stripes = stripes, .end = stripes + ns * @sizeOf(kernels.Seg) };
++}
++
++/// Work entries a call may list: a split call's tiles (rows <= split_rows) each list their keys' sub-chunks at most.
++fn worksCap(c: *const cfg.Config, s: Shape) usize {
++    const chunks: usize = stride(c, s.context - 1) * kernels.subs;
++    return kernels.tileCount(@min(s.rows, kernels.split_rows), c.group()) * chunks;
++}
++
++/// The blocks a split call's tile `t` lists (`m0` its first pair): sub-chunk z of its keys, up to the tile's own last
++/// position and the call's `slots_rh` sub-chunks a row.
++fn tileWork(g: kernels.Seg, m0: i32, group: u32, slots_rh: u32) u32 {
++    const per: i32 = @intCast(group);
++    const last_row = @min(m0 + @as(i32, kernels.tile_pairs) - 1, g.n * per - 1);
++    const tile_hi = g.p0 + @divTrunc(last_row, per);
++    return @min(slots_rh, @as(u32, @intCast(tile_hi)) / kernels.global_sub + 1);
+ }
+ 
+ /// The ids buffer's last bytes, past every call's staged words (uploads never reach them): tf_ink2_route's
+ /// finished-block counts, a u32 a row (ops.routes takes fewer than 32 rows), zeroed once and left zero by the kernel.
+ const stage_tail = 256;
+ 
+-fn stageBytes(n: usize, ni: usize, nt: usize) usize {
+-    return layout(n, ni, nt, maxStripes(n)).end + stage_tail;
++fn stageBytes(n: usize, ni: usize, nt: usize, nw: usize) usize {
++    return layout(n, ni, nt, nw, maxStripes(n)).end + stage_tail;
+ }
+ 
+ /// A global query stripe's rows are a multiple of this: the prompt kernel's (row, head) blocks fall as in one call.
+@@ -975,7 +992,8 @@ pub const Images = struct { rows: u64, spans: []const vision.Span, lo: usize };
+ 
+ /// A staged call: its rows, streams, tiles, the latest row's position and the partials' stride.
+ /// `stripe` > 0: global layers attend in query stripes of that many rows (one stream; partials past one call's rows).
+-pub const Plan = struct { n: usize, ni: usize, nt: usize, last: usize, stride: u32, stripe: usize = 0 };
++/// `work` > 0: the call's split global blocks are listed (TF_INKLING2_ATTN_WORK; its grid is `work` blocks).
++pub const Plan = struct { n: usize, ni: usize, nt: usize, last: usize, stride: u32, stripe: usize = 0, work: u32 = 0 };
+ 
+ pub const Forward = struct {
+     d: *const cuda.Driver,
+@@ -1294,12 +1312,28 @@ pub const Forward = struct {
+         const stripe = (if (ni == 1) stripeRows(c, n, f.shape.heads, sp, f.b.parts.slots) else if (n * f.shape.heads * sp <= f.b.parts.slots) @as(?usize, 0) else null) orelse return error.Inkling2Partials;
+         const ns: usize = if (stripe > 0) (n + stripe - 1) / stripe else 0;
+         if (ns > maxStripes(f.shape.rows)) return error.Inkling2Partials;
+-        const lay = layout(n, ni, nt, ns);
++        // TF_INKLING2_ATTN_WORK: a split global call lists its blocks (a tile's sub-chunks up to its own keys) so
++        // the launch runs only those, not every tile at the longest segment's chunk count (kernels.attend)
++        const nw = worksCap(c, f.shape);
++        const listed = f.m.attn.attn_work and ns == 0 and kernels.splitRows(@intCast(n), @intCast(f.shape.heads), sp, f.b.parts.slots);
++        const lay = layout(n, ni, nt, if (listed) nw else 0, ns);
+         try host.appendNTimes(gpa, 0, lay.segs[0] - host.items.len);
+         try host.appendSlice(gpa, std.mem.sliceAsBytes(segs[0][0..ni]));
+         try host.appendSlice(gpa, std.mem.sliceAsBytes(segs[1][0..ni]));
+         try host.appendSlice(gpa, std.mem.sliceAsBytes(cs[0..ni]));
+         try host.appendSlice(gpa, std.mem.sliceAsBytes(tl[0..nt]));
++        var work: u32 = 0;
++        if (listed) for (tl[0..nt], 0..) |t, i| {
++            const need = tileWork(segs[0][@intCast(t.seg)], t.m0, c.group(), sp * kernels.subs);
++            var z: u32 = 0;
++            while (z < need) : (z += 1) {
++                std.debug.assert(@as(usize, work) < nw); // worksCap holds every tile's sub-chunks
++                const one: kernels.Work = .{ .at = @intCast(i), .z = @intCast(z) };
++                try host.appendSlice(gpa, std.mem.asBytes(&one));
++                work += 1;
++            }
++        };
++        try host.appendNTimes(gpa, 0, lay.stripes - host.items.len);
+         for (0..ns) |j| {
+             const r0 = j * stripe;
+             const g = segs[1][0];
+@@ -1307,7 +1341,7 @@ pub const Forward = struct {
+             try host.appendSlice(gpa, std.mem.asBytes(&one));
+         }
+         std.debug.assert(host.items.len == lay.end);
+-        const p: Plan = .{ .n = n, .ni = ni, .nt = nt, .last = last, .stride = sp, .stripe = stripe };
++        const p: Plan = .{ .n = n, .ni = ni, .nt = nt, .last = last, .stride = sp, .stripe = stripe, .work = work };
+         try f.stream.synchronize(); // the previous call's kernels may still read the staged rows
+         try f.b.ids.upload(0, host.items);
+         return p;
+@@ -1323,9 +1357,9 @@ pub const Forward = struct {
+         const b = f.b;
+         const base = b.ids.ptr;
+         const ns: usize = if (p.stripe > 0) (n + p.stripe - 1) / p.stripe else 0;
+-        const lay = layout(n, p.ni, p.nt, ns);
++        const lay = layout(n, p.ni, p.nt, if (p.work > 0) worksCap(c, f.shape) else 0, ns);
+         var rows_by: [2]kernels.Rows = undefined;
+-        for (&rows_by, lay.segs) |*r, at| r.* = .{ .rows = @intCast(n), .heads = @intCast(f.shape.heads), .kv_heads = @intCast(f.shape.kv), .pos = base + n * 4, .seg_of = base + n * 8, .segs = base + at, .tiles = base + lay.tiles, .n_tiles = @intCast(p.nt), .last_pos = @intCast(p.last), .streams = @intCast(p.ni) };
++        for (&rows_by, lay.segs) |*r, at| r.* = .{ .rows = @intCast(n), .heads = @intCast(f.shape.heads), .kv_heads = @intCast(f.shape.kv), .pos = base + n * 4, .seg_of = base + n * 8, .segs = base + at, .tiles = base + lay.tiles, .n_tiles = @intCast(p.nt), .last_pos = @intCast(p.last), .streams = @intCast(p.ni), .work = if (p.work > 0) base + lay.work else 0, .work_n = p.work };
+         const conv_segs = base + lay.conv;
+         const streams = p.ni;
+         try ops.embed(k, s, base, n, f.w.embed, f.w.embed_norm, b.x, h, c.eps);
+@@ -1580,16 +1614,26 @@ fn copy(d: *const cuda.Driver, dst: u64, src: u64, bytes: usize, s: cuda.Stream)
+ }
+ 
+ test "forward: a staged call's words sit where launch reads them" {
+-    const l = layout(3, 2, 2, 0);
++    const l = layout(3, 2, 2, 2, 0);
+     try std.testing.expectEqual(@as(usize, 48), l.segs[0]);
+     try std.testing.expectEqual(@as(usize, 48 + 2 * 2 * 24), l.conv); // two segment arrays (sliding, global)
+     try std.testing.expectEqual(@as(usize, 48 + 2 * 2 * 24 + 2 * 16), l.tiles);
++    try std.testing.expectEqual(@as(usize, 48 + 2 * 2 * 24 + 2 * 16 + 2 * 8), l.work); // a split call's blocks
+     try std.testing.expectEqual(@as(usize, 24), @sizeOf(kernels.Seg));
+     const c: cfg.Config = .{};
+     try std.testing.expectEqual(@as(u32, 5), stride(&c, 100));
+     try std.testing.expectEqual(@as(u32, 64), stride(&c, 1048575));
+ }
+ 
++test "forward: a split call's tile lists the sub-chunks its keys reach" {
++    // a 128K stream's 2-row tile and a 2-row stream's at position 0, six query heads a key head
++    const long: kernels.Seg = .{ .row0 = 0, .n = 2, .p0 = 131072, .off = 0 };
++    const short: kernels.Seg = .{ .row0 = 2, .n = 2, .p0 = 0, .off = 0 };
++    try std.testing.expectEqual(@as(u32, 129), tileWork(long, 0, 6, 129)); // positions 131072, 131073
++    try std.testing.expectEqual(@as(u32, 128), tileWork(long, 0, 6, 128)); // the call's partials cap it
++    try std.testing.expectEqual(@as(u32, 1), tileWork(short, 0, 6, 128));
++}
++
+ test {
+     _ = @import("forward_test.zig");
+ }
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+index 9ab56821a..52cd50e96 100644
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -28,6 +28,8 @@ pub const prompt4_preexp_shared = 2 * (2 * tile_keys * head_dim); // 2 stages x
+ pub const Seg = extern struct { row0: i32, n: i32, p0: i32, pad: i32 = 0, off: i64 };
+ /// A block's (row, head) pairs: segment `seg`, pairs m0..m0+63 of it (attention.cu's int2).
+ pub const Tile = extern struct { seg: i32, m0: i32 };
++/// A split call's block: tile `at` of the tiles, its keys' sub-chunk `z` (attention.cu's work entry, an int2).
++pub const Work = extern struct { at: i32, z: i32 };
+ 
+ /// A layer's cache shape for the kernels: `window` 0 is a global layer; `ring` slots a key head (a multiple of 64).
+ pub const Layer = struct {
+@@ -159,6 +161,7 @@ pub const Kernels = struct {
+     fa2_sliding: bool = false,
+     rel_fused: bool = false, // TF_INKLING2_REL_FUSED: sliding prompt calls on int4 caches skip tf_ink2_rel_table
+     db: Db = .auto,
++    attn_work: bool = false, // TF_INKLING2_ATTN_WORK: global calls launch only the blocks that hold keys
+     sms: u32 = 48, // the device's multiprocessors (bf16's prefetching blocks take one each)
+     /// TF_INKLING2_PDL (Modules.load sets it): prep_conv, rel_table, attn{,8,4}, attn_db{,8,4} and merge{,4} launch
+     /// dependent (attention.cu opens each with tf_pdl::enter()); prep, the fold and prompt kernels stay plain.
+@@ -198,6 +201,7 @@ pub const Kernels = struct {
+             .attn_sl_prompt4 = try mod.function("tf_ink2_attn_sl_prompt4"),
+             .fa2_sliding = try env.read(bool, "TF_INKLING2_FA2_SLIDING", true),
+             .rel_fused = try env.read(bool, "TF_INKLING2_REL_FUSED", true),
++            .attn_work = try env.read(bool, "TF_INKLING2_ATTN_WORK", false),
+             .db = if (db) |on| (if (on) Db.on else Db.off) else .auto,
+             .mod = mod,
+             .pmod = pmod,
+@@ -247,6 +251,8 @@ pub const Rows = struct {
+     last_pos: u32, // the call's latest row position (a global layer's chunks run to it)
+     streams: u32 = 1, // segments in `segs`: one stream's prompt rows take the prompt kernel
+     no_split: bool = false, // a query stripe: never the split kernel, so its rows' bits are the whole call's
++    work: u64 = 0, // TF_INKLING2_ATTN_WORK: a split call's `work_n` (tile, sub-chunk) blocks (0: blockIdx maps them)
++    work_n: u32 = 0,
+ };
+ 
+ fn int(x: anytype) c_int {
+@@ -360,7 +366,8 @@ pub fn prefetches(k: *const Kernels, kv: Cache, global_layer: bool, grid: cuda.D
+ }
+ 
+ /// A decode attention launch (tf_ink2_attn's arguments in `a`): the prefetching form where `prefetches` says.
+-fn attnGo(k: *const Kernels, s: cuda.Stream, kv: Cache, global_layer: bool, grid: cuda.Dim3, a: *cuda.Args) !void {
++fn attnGo(k: *const Kernels, s: cuda.Stream, kv: Cache, global_layer: bool, grid: cuda.Dim3, a: *cuda.Args, work: u64) !void {
++    a.add(work); // the split call's blocks (the kernels' last argument; 0: every tile at the call's chunk count)
+     const i = kind(kv);
+     if (!prefetches(k, kv, global_layer, grid)) return goDep(k, if (kv.int4) k.attn4 else if (kv.fp8()) k.attn8 else k.attn, s, grid, 128, 0, a);
+     return goDep(k, k.attn_db[i], s, grid, 128, if (i == 0) db_shared else 0, a);
+@@ -419,10 +426,11 @@ pub fn attendWithSlab(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stri
+                 a.add(kv.page_table);
+                 a.add(int(kv.max_pages));
+             }
+-            try attnGo(k, s, kv, false, grid, &a);
++            try attnGo(k, s, kv, false, grid, &a, 0);
+         }
+     } else if (split(r, stride, slots)) {
+-        // every sub-chunk of `stride` chunks (past the rows return at once), so graphs replay by stride
++        // every sub-chunk of `stride` chunks (past the rows return at once), so graphs replay by stride; with the
++        // call's work list, only the blocks that hold keys launch (TF_INKLING2_ATTN_WORK, `stage`)
+         per = subs;
+         slots_rh = stride * subs;
+         for ([_]u32{ r.heads, r.kv_heads, l.ring, 0, l.chunk, 0, slots_rh }) |v| a.add(int(v));
+@@ -433,7 +441,8 @@ pub fn attendWithSlab(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stri
+             a.add(kv.page_table);
+             a.add(int(kv.max_pages));
+         }
+-        try attnGo(k, s, kv, true, .{ .x = r.n_tiles, .y = r.kv_heads, .z = slots_rh }, &a);
++        const grid: cuda.Dim3 = if (r.work != 0) .{ .x = r.work_n, .y = r.kv_heads, .z = 1 } else .{ .x = r.n_tiles, .y = r.kv_heads, .z = slots_rh };
++        try attnGo(k, s, kv, true, grid, &a, r.work);
+     } else if (r.streams == 1) { // one stream's rows: 128 pairs a block share each K/V tile, the fold's bits
+         var p: cuda.Args = .{};
+         for ([_]u64{ q, kv.k, kv.v, tab, r.segs, part_o, part_ml }) |v| p.add(v);
+@@ -445,6 +454,9 @@ pub fn attendWithSlab(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stri
+             p.add(int(kv.max_pages));
+         }
+         const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
++        // TF_INKLING2_ATTN_WORK: the chunks up to this call's own last position (a query stripe's, for a striped
++        // call), not the whole call's: a tile's chunks past its keys return at once and write nothing.
++        const zc = if (k.attn_work) @min(stride, chunks(r.last_pos, l.chunk)) else stride;
+         if (kv.int4 and k.prompt4_fp8 and k.prompt4_preexp and preexp_slab != 0 and r.rows >= 256 and l.chunk % tile_keys == 0) {
+             const live_chunks = slotsFor(l, r.last_pos + 1);
+             const full_tiles = l.chunk / tile_keys;
+@@ -465,11 +477,11 @@ pub fn attendWithSlab(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stri
+                 try goShared(k.attn_prompt4_fp8_preexp, s, .{ .x = blocks, .y = r.kv_heads, .z = 1 }, prompt_threads, prompt4_preexp_shared, &cp);
+             }
+         } else if (kv.int4 and k.prompt4_fp8) {
+-            try goShared(k.attn_prompt4_fp8, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, prompt4_fp8_shared, &p);
++            try goShared(k.attn_prompt4_fp8, s, .{ .x = blocks, .y = r.kv_heads, .z = zc }, prompt_threads, prompt4_fp8_shared, &p);
+         } else if (kv.int4) {
+-            try goShared(k.attn_prompt4, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, prompt4_shared, &p);
++            try goShared(k.attn_prompt4, s, .{ .x = blocks, .y = r.kv_heads, .z = zc }, prompt_threads, prompt4_shared, &p);
+         } else {
+-            try goShared(if (kv.fp8()) k.attn_prompt8 else k.attn_prompt, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, prompt_shared, &p);
++            try goShared(if (kv.fp8()) k.attn_prompt8 else k.attn_prompt, s, .{ .x = blocks, .y = r.kv_heads, .z = zc }, prompt_threads, prompt_shared, &p);
+         }
+     } else { // a block a chunk, its sub-chunks folded in order
+         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| a.add(int(v));
+@@ -496,7 +508,12 @@ fn addScales(a: *cuda.Args, kv: Cache) void {
+ 
+ /// Whether a global call runs a block a sub-chunk: few rows, and partials for every row, head and sub-chunk.
+ pub fn split(r: Rows, stride: u32, slots: usize) bool {
+-    return !r.no_split and r.rows <= split_rows and @as(usize, r.rows) * r.heads * stride * subs <= slots;
++    return !r.no_split and splitRows(r.rows, r.heads, stride, slots);
++}
++
++/// `split` without the call's `no_split` (a staged call says whether its blocks list their sub-chunks).
++pub fn splitRows(rows: u32, heads: u32, stride: u32, slots: usize) bool {
++    return rows <= split_rows and @as(usize, rows) * heads * stride * subs <= slots;
+ }
+ 
+ /// Chunks a sliding tile's keys span at most: its rows (64 pairs over `group` heads) plus the window before them.
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 232a818f7..3413e1c37 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -277,6 +277,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_MXFP8_CACHE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 with TF_INKLING2_PREFILL_MXFP8 on sm_120: the first layers' prompt q, r and gate stay converted to MXFP8 codes and swizzled scales, read by every pass in place of its slot conversion; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MXFP8_CACHE_LAYERS", .scope = .inkling2, .kind = .u32, .forms = "a whole layer count from 0 to 4294967295 clamped to the model's layers (TF_INKLING2_MXFP8_CACHE's retained layers, about 30 MiB a rank each; unset or 0 is 8; only the flag turns it off)" },
+     .{ .name = "TF_INKLING2_EXL3_GU_SCHED", .scope = .inkling2, .kind = .u32, .max = 3, .forms = "0 to 3 (1: a tiled prompt experts call's live gate/up items are counted before the gate/up kernel in one log line, with the call's empty tiles and the experts that have 4, 3, 2 or 1 of their 64-member tiles; 2 puts the fullest tiles first and 3 the fullest experts first (an expert's tiles kept together), the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_ATTN_WORK", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a global call launches only the attention blocks that hold keys instead of every tile at the call's longest position; the same keys, sums and bits; unset or blank is 0)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_GRAPHS", .scope = .minimax_m3, .kind = .flag, .forms = "0 or 1 (1 records one-stream decode verify windows as CUDA graphs; default 0)" },
+     .{ .name = "TF_NEMOTRON_RANK", .scope = .nemotron, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },

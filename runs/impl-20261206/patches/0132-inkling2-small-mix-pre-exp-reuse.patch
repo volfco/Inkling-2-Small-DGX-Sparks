@@ -1,0 +1,131 @@
+From 6d97f604d08212bdcd0257a999d837509973b514 Mon Sep 17 00:00:00 2001
+From: colum <noreply@localhost>
+Date: Sun, 6 Dec 2026 19:45:36 -0800
+Subject: [PATCH] 0132 inkling2: reuse softmax numerators in
+ tf_ink2_mix_rows_pre_v1/v3
+
+The vectorized wide prefill residual mix (0054) normalized each query's block
+scores with expf(l[j] - m) evaluated twice a term: once into the denominator
+sum t, again to store expf(l[j] - m) * inv_t. tf_ink2_mix_rows_pre_v1 took
+782.23 ms of the 2026-12-04 32K profile (6.1%, 704 launches, 1111.1 us mean).
+
+TF_INKLING2_MIX_PRE_REUSE=1 (new, default 0) loads tf_ink2_mix_rows_pre_v1r/v3r
+instead: each numerator is kept in its wts slot through normalization, expf
+runs once a term, t is summed in the same j order and each value is the same
+multiply by 1/t. expf(l[j] - m) is deterministic over the same input bits, so
+the retained numerator equals the second evaluation bit for bit and the outputs
+are unchanged: bit-expectation bit-exact, only instruction count changes. The
+denominator summation order is preserved exactly. Unset or 0 keeps
+tf_ink2_mix_rows_pre_v1/v3 with today's body (the REUSE = false instantiation),
+so the default path is bit-for-bit today's behavior.
+
+Ceiling: 10% of the kernel's 782 ms = 78 ms of cold 32K time to first token
+before overlap (same rate would add ~9 ms from v3's 89.29 ms). Byte-compare,
+timing-by-residual-block-count plan and kill rule in
+runs/impl-20261206/NOTES-0132.md.
+---
+ zig/kernels/cuda/inkling2/ops.cu      | 30 +++++++++++++++++++++++----
+ zig/src/families/inkling2/ops.zig     |  9 +++++++-
+ zig/src/platform/environment.zig      |  1 +
+ zig/src/platform/environment_test.zig |  1 +
+ 4 files changed, 36 insertions(+), 5 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index ba5afe92e..c358950ab 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -1964,7 +1964,7 @@ __device__ __forceinline__ void store8_bf16(uint16_t* p, const float (&v)[8]) {
+     *reinterpret_cast<uint4*>(p) = u;
+ }
+ 
+-template <int NQ>
++template <int NQ, bool REUSE = false>
+ __device__ __forceinline__ void mixPreV(const MixArgs a, const MixPre* __restrict__ pre) {
+     __shared__ float sh[32 * 4];
+     __shared__ float wts[NQ][kMaxBlocks + 1];
+@@ -2011,9 +2011,20 @@ __device__ __forceinline__ void mixPreV(const MixArgs a, const MixPre* __restric
+             float* l = wts[threadIdx.x];
+             float m = -INFINITY, t = 0.0f;
+             for (int j = 0; j < n; ++j) m = fmaxf(m, l[j]);
+-            for (int j = 0; j < n; ++j) t += expf(l[j] - m);
+-            const float inv_t = 1.0f / t;
+-            for (int j = 0; j < n; ++j) l[j] = expf(l[j] - m) * inv_t;
++            if (REUSE) {
++                // each numerator kept in l[j]: expf once a term, t summed in the same j order (the same bits)
++                for (int j = 0; j < n; ++j) {
++                    const float num = expf(l[j] - m);
++                    l[j] = num;
++                    t += num;
++                }
++                const float inv_t = 1.0f / t;
++                for (int j = 0; j < n; ++j) l[j] *= inv_t;
++            } else {
++                for (int j = 0; j < n; ++j) t += expf(l[j] - m);
++                const float inv_t = 1.0f / t;
++                for (int j = 0; j < n; ++j) l[j] = expf(l[j] - m) * inv_t;
++            }
+         }
+         __syncthreads();
+     }
+@@ -2074,6 +2085,17 @@ tf_ink2_mix_rows_pre_v3(const MixArgs a, const MixPre* __restrict__ pre) {
+     mixv::mixPreV<3>(a, pre);
+ }
+ 
++// TF_INKLING2_MIX_PRE_REUSE: v1/v3 with each softmax numerator kept through normalization (the same bits)
++extern "C" __global__ void __launch_bounds__(mixv::kThreads)
++tf_ink2_mix_rows_pre_v1r(const MixArgs a, const MixPre* __restrict__ pre) {
++    mixv::mixPreV<1, true>(a, pre);
++}
++
++extern "C" __global__ void __launch_bounds__(mixv::kThreads)
++tf_ink2_mix_rows_pre_v3r(const MixArgs a, const MixPre* __restrict__ pre) {
++    mixv::mixPreV<3, true>(a, pre);
++}
++
+ // TF_INKLING2_PREFILL_MXFP8: Blackwell cuBLASLt VEC32_UE8M0 128x4 swizzled scale layout quantizers for BF16
+ // activations and Q8 weights (E4M3 codes + UE8M0 power-of-2 scales per 32 elements).
+ namespace mxfp8q {
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 1dd794286..9e96483ca 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -150,7 +150,14 @@ pub const Kernels = struct {
+             .mix_pre = try mod.function("tf_ink2_mix_pre"),
+             .mix_rows_pre = try mod.function("tf_ink2_mix_rows_pre"),
+             .mix_rows_pre_c = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE_C", true)) try mod.function("tf_ink2_mix_rows_pre_c") else null,
+-            .mix_rows_pre_v = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE_V", true)) .{ try mod.function("tf_ink2_mix_rows_pre_v1"), try mod.function("tf_ink2_mix_rows_pre_v3") } else null,
++            .mix_rows_pre_v = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE_V", true)) blk: {
++                // TF_INKLING2_MIX_PRE_REUSE: v1r/v3r keep each softmax numerator expf(l[j] - m) (the same bits)
++                const reuse = try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE_REUSE", false);
++                const v1: [:0]const u8 = if (reuse) "tf_ink2_mix_rows_pre_v1r" else "tf_ink2_mix_rows_pre_v1";
++                const v3: [:0]const u8 = if (reuse) "tf_ink2_mix_rows_pre_v3r" else "tf_ink2_mix_rows_pre_v3";
++                const f: [2]cuda.Function = .{ try mod.function(v1), try mod.function(v3) };
++                break :blk f;
++            } else null,
+             .pre_on = try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE", true),
+             .rowdot = try mod.function("tf_ink2_rowdot"),
+             .rowdot_rows = .{ try mod.function("tf_ink2_rowdot_r8"), try mod.function("tf_ink2_rowdot_r16") },
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index df43437d3..9d10c9e84 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -270,6 +270,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_SHARED_STREAMS", .scope = .inkling2, .kind = .u32, .max = 16, .forms = "a whole stream count from 0 to 16 (the streams one shared decode forward admits, sizing its rollback history, both full-vocabulary sampling buffers and its logits rows to that many eight-row windows; unset or 0 is 16, today's buffers)" },
+     .{ .name = "TF_INKLING2_CONV_HIST_SKIP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a shared verify where every stream advances one row passes no conv history, skipping those rows' conv-input stores; such a round's windows' only legal keep count is one, which returns before the rewind reads the history; any window that can be shortened keeps normal history; the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_Q8_PREPACK", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_80 with Q8_TC: the merged decode set reads a load-time byte-permuted copy of each projection's 8-bit codes so the Tensor Core lanes hold their operands directly, the same bits; costs each covered weight's codes bytes again; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_MIX_PRE_REUSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_ink2_mix_rows_pre_v1r/v3r keep each softmax numerator expf(l[j] - m) through normalization instead of evaluating it a second time, the same denominator summation order and the same bits; unset or blank is 0)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_GRAPHS", .scope = .minimax_m3, .kind = .flag, .forms = "0 or 1 (1 records one-stream decode verify windows as CUDA graphs; default 0)" },
+     .{ .name = "TF_NEMOTRON_RANK", .scope = .nemotron, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 68db4223a..3a5e09946 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -146,6 +146,7 @@ const valid = [_]Case{
+     .{ .name = "TF_INKLING2_EXL3_PAGE_GRAN", .raw = "2", .n = 2 },
+     .{ .name = "TF_INKLING2_CONV_HIST_SKIP", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_Q8_PREPACK", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_MIX_PRE_REUSE", .raw = "1", .n = 1 },
+     .{ .name = "TF_NEMOTRON_RANK", .raw = "0", .n = 0 },
+     .{ .name = "TF_NEMOTRON_WORLD", .raw = "4294967295", .n = 4294967295 },
+     .{ .name = "TF_NEMOTRON_WIDE_ROUNDS", .raw = "0", .n = 0 },

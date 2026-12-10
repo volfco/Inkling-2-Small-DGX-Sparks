@@ -1,0 +1,264 @@
+From 4416c2270173cb0564d82c5c63db384c92fa1a8a Mon Sep 17 00:00:00 2001
+From: colum <noreply@localhost>
+Date: Sun, 6 Dec 2026 20:28:37 -0800
+Subject: [PATCH] 0134 inkling2: a following rank skips the host work whose
+ results it discards
+
+todo.md item 4 of "Dividing work between the two Sparks", tested as two
+independent default-off changes so the bench attributes them separately.
+
+(a) TF_INKLING2_FOLLOW_IDS_SLICE: on prefill the follower built and zeroed a
+whole-prompt u32 array per chunk (16 MiB of host zeroing per 128K-token
+request in 4K chunks, plus 32 alloc/free pairs) only to read the chunk's own
+rows. Engine.prefillChunk now takes those rows as a slice with their absolute
+offset and the prompt's length (a la glm's prefillChunk), and the follower's
+chunk step passes the link's ids straight through.
+
+(b) TF_INKLING2_FOLLOW_WINNERS_TRIM: on greedy decode both ranks downloaded
+and merged the gathered winners although the follower discards them (rank 0's
+next step carries every drawn id back). The follower keeps the collective and
+its slot updates and leaves the download and merge to rank 0; its RoCE gather
+error check moves to the next ordered synchronization (gatheredDeferred, run
+right after Link.receive's own synchronize over the same stream). The gather
+error words are sticky (roce_gather.cu writes C_ERROR once and never clears
+it; roce.zig's check only reads), so the late check still catches a failure.
+
+Both flags default off = today's behaviour bit-for-bit. With either on the
+output ids are unchanged: only host work whose results this rank never reads
+is removed, and every kernel, collective and graph key is untouched. The
+skip applies only while follow.zig runs the rank, so tf-inkling2-engine's
+two-rank greedy checks (which do read both ranks' draws) keep their draws
+even with the flags set.
+---
+ zig/src/families/inkling2/engine.zig      | 51 ++++++++++++++++++-----
+ zig/src/families/inkling2/engine_main.zig |  4 +-
+ zig/src/families/inkling2/follow.zig      | 25 +++++++----
+ zig/src/platform/environment.zig          |  2 +
+ zig/src/platform/environment_test.zig     |  4 ++
+ 5 files changed, 66 insertions(+), 20 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index ca98d3037..d4530606d 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -119,6 +119,10 @@ pub const Engine = struct {
+     stream_limit: usize = max_shared, // streams one shared decode forward admits (TF_INKLING2_SHARED_STREAMS)
+     decode_rows: usize = shared_rows, // its rows at most (stream_limit * window_rows): the decode buffers' rows
+     conv_hist_skip: bool = false, // TF_INKLING2_CONV_HIST_SKIP: an all-single-row shared verify passes no conv history
++    following: bool = false, // follow.zig's loop runs this rank: rank 0's next steps carry every drawn id back, so its draws' outputs are never read
++    follow_ids_slice: bool = false, // TF_INKLING2_FOLLOW_IDS_SLICE: a follower's prompt pass reads its chunk's rows alone (follow.zig)
++    follow_winners: bool = false, // TF_INKLING2_FOLLOW_WINNERS_TRIM: a follower's greedy draw skips the winners it discards (drawTop1Parts, draw)
++    gather_deferred: bool = false, // a trimmed greedy draw's gather error waits for the next ordered sync (gatheredDeferred)
+ 
+     pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8, rank: usize, world: usize, o: Options) !*Engine {
+         const e = try gpa.create(Engine);
+@@ -134,6 +138,8 @@ pub const Engine = struct {
+         e.decode_rows = e.stream_limit * window_rows;
+         e.conv_hist_skip = try env.read(bool, "TF_INKLING2_CONV_HIST_SKIP", false);
+         if (e.conv_hist_skip) std.log.info("inkling2: TF_INKLING2_CONV_HIST_SKIP=1: a shared verify where every stream advances one row passes no conv history (those rows' hist stores are skipped; the same bits)", .{});
++        e.follow_ids_slice = try env.read(bool, "TF_INKLING2_FOLLOW_IDS_SLICE", false);
++        e.follow_winners = try env.read(bool, "TF_INKLING2_FOLLOW_WINNERS_TRIM", false);
+         if (e.stream_limit != max_shared) std.log.info("inkling2: TF_INKLING2_SHARED_STREAMS={d}: a shared decode forward admits {d} streams ({d} rows), its rollback history, both sampling buffers and its logits rows sized to {d} rows", .{ e.stream_limit, e.stream_limit, e.decode_rows, e.decode_rows });
+         const f8: weights.Fp8Load = .{ .k = &e.m.ops, .dense = try env.read(bool, "TF_INKLING2_DENSE_FP8", false), .head = try env.read(bool, "TF_INKLING2_HEAD_FP8", false) };
+         e.w = try weights.load(gpa, io, d, &e.m.dense, stream, dir, c, rank, world, f8);
+@@ -432,15 +438,17 @@ pub const Engine = struct {
+         return .{ .d = e.d, .m = &e.m, .w = &e.w, .b = b, .shape = shape, .stream = e.stream, .exchange = e.exchange };
+     }
+ 
+-    /// Up to `rows` rows (prompt_rows, or pass_rows when no kept mark falls inside) of the bound slot's prompt from
+-    /// `start` (a grid step; 0: a fresh pass); the first token once it ends the prompt.
+-    pub fn prefillChunk(e: *Engine, ids: []const u32, start: usize, rows: usize) !?u32 {
++    /// The rows `ids` holds (at most pass_rows; a pass takes prompt_rows, or pass_rows when no kept mark falls
++    /// inside) of the bound slot's prompt at absolute `start` (a grid step; 0: a fresh pass) of a prompt `total`
++    /// long; the first token once the rows end the prompt. Only the rows `ids` holds are read: their positions
++    /// come from `start`, so no caller builds a whole-prompt array.
++    pub fn prefillChunk(e: *Engine, ids: []const u32, start: usize, total: usize) !?u32 {
+         const st = &e.st.?;
+-        if (ids.len == 0 or ids.len + window_rows >= e.capacity) return error.PromptTooLong;
+-        if (start >= ids.len or rows == 0 or rows > e.pass_rows) return error.BadChunk;
++        if (total == 0 or total + window_rows >= e.capacity) return error.PromptTooLong;
++        if (ids.len == 0 or ids.len > e.pass_rows or start >= total or start + ids.len > total) return error.BadChunk;
+         if (start == 0) try st.clearSlot(&e.c, e.d, e.slot, e.stream) else if (start != st.pos[e.slot]) return error.BadChunk;
+         e.states.overwrite(e.slot, start); // states on this slot past `start` lose their rows to this pass
+-        const end = @min(ids.len, start + rows);
++        const end = start + ids.len;
+         try st.ensurePages(e.slot, end + window_rows, &e.states);
+         try st.syncPageTable(e.stream);
+         var f = e.forward(&e.bp, e.shape_p);
+@@ -453,9 +461,9 @@ pub const Engine = struct {
+         var n: usize = 0;
+         while (at < end) : (at += n) {
+             n = @min(end - at, most);
+-            const item = [_]fw.Item{.{ .slot = e.slot, .ids = @ptrCast(ids[at..][0..n]) }};
++            const item = [_]fw.Item{.{ .slot = e.slot, .ids = @ptrCast(ids[at - start..][0..n]) }};
+             var g = f;
+-            g.skip_logits = at + n < ids.len; // only the prompt's last call has a draw to make
++            g.skip_logits = at + n < total; // only the prompt's last call has a draw to make
+             if (e.rows.len > 0 and e.rows[e.slot].spans.items.len > 0) g.images = .{ .rows = e.rows[e.slot].buf.?.ptr, .spans = e.rows[e.slot].spans.items, .lo = at };
+             if (e.taps_on) g.taps = .{ .buf = e.taps_p.?.ptr, .row0 = at - start, .prenorm48 = e.tap_form.prenorm48, .shift = e.tap_form.shift };
+             e.gen += 1;
+@@ -467,15 +475,15 @@ pub const Engine = struct {
+             e.chunk_rows = end - start;
+             e.chunk_gen = e.gen;
+             // the prompt's last row, for the first draft: the slot's own (the next forward overwrites the chunk's)
+-            if (end == ids.len) try e.holdRows(e.slot, e.taps_p.?.ptr, end - 1 - start, end - 1, 1);
++            if (end == total) try e.holdRows(e.slot, e.taps_p.?.ptr, end - 1 - start, end - 1, 1);
+         }
+-        if (end < ids.len) return null;
++        if (end < total) return null;
+         if (e.prompt_logits) |pl| {
+             const bytes = e.w.share.vocab.len() * 4;
+             try e.d.check(e.d.api.cuMemcpyDtoDAsync_v2(pl.ptr + e.slot * bytes, e.bp.logits.ptr, bytes, e.stream.handle), "cuMemcpyDtoDAsync");
+         }
+         var t: [1]u32 = undefined;
+-        try e.draw(&e.bp, 0, 1, ids.len, e.seqs[e.slot].sampling, &t); // the last row's logits sit at row 0
++        try e.draw(&e.bp, 0, 1, total, e.seqs[e.slot].sampling, &t); // the last row's logits sit at row 0
+         return t[0];
+     }
+ 
+@@ -669,6 +677,14 @@ pub const Engine = struct {
+             .local => {},
+             .nccl => |x| if (x.group) |g| try g.allGather(e.stream, vals, e.picks.ptr, stride) else try x.lib.check(x.lib.api.ncclAllGather(vals, e.picks.ptr, stride, .u8, x.comm, e.stream.handle), "ncclAllGather"),
+         }
++        if (e.following and e.follow_winners) {
++            // rank 0 sends every drawn id back with its next step: keep the collective and this rank's slot
++            // updates, leave the winners' download and merge to rank 0 and the gather's error to the next
++            // ordered synchronize (gatheredDeferred, right after Link.receive's own in follow.zig)
++            for (parts) |p| e.slot = p.slot;
++            e.gather_deferred = true;
++            return;
++        }
+         try e.stream.synchronize();
+         try e.gathered();
+         const bytes = e.picks_host[0 .. sh.world * stride];
+@@ -720,6 +736,11 @@ pub const Engine = struct {
+             .local => {},
+             .nccl => |x| if (x.group) |g| try g.allGather(e.stream, vals, e.picks.ptr, stride) else try x.lib.check(x.lib.api.ncclAllGather(vals, e.picks.ptr, stride, .u8, x.comm, e.stream.handle), "ncclAllGather"),
+         }
++        if (e.following and e.follow_winners) {
++            // as drawTop1Parts: this rank never reads its drawn ids, so no download, merge or sync here
++            e.gather_deferred = true;
++            return;
++        }
+         try e.stream.synchronize();
+         try e.gathered();
+         const bytes = e.picks_host[0 .. sh.world * stride];
+@@ -748,6 +769,14 @@ pub const Engine = struct {
+         }
+     }
+ 
++    /// A trimmed follower draw's gather error, checked at the next ordered synchronize (Link.receive's own, over
++    /// this same stream, in follow.zig): the gather's error words are sticky, so a late check still catches it.
++    pub fn gatheredDeferred(e: *Engine) !void {
++        if (!e.gather_deferred) return;
++        e.gather_deferred = false;
++        try e.gathered();
++    }
++
+     /// Bytes a kept state takes on this rank: the slot's sliding rings and conv states (global rows stay in place).
+     pub fn stateBytes(e: *const Engine) u64 {
+         return kept.bytes(&e.c, &e.st.?, e.convBytes());
+diff --git a/zig/src/families/inkling2/engine_main.zig b/zig/src/families/inkling2/engine_main.zig
+index fe2de1555..7b82793ae 100644
+--- a/zig/src/families/inkling2/engine_main.zig
++++ b/zig/src/families/inkling2/engine_main.zig
+@@ -102,7 +102,7 @@ fn greedy(e: *ink.engine.Engine, a: std.mem.Allocator, ids: []const u32, n: usiz
+     e.begin(null);
+     var at: usize = 0;
+     var tok: u32 = while (true) : (at += ink.engine.prompt_rows) {
+-        if (try e.prefillChunk(ids, at, ink.engine.prompt_rows)) |t| break t;
++        if (try e.prefillChunk(ids[at..@min(ids.len, at + ink.engine.prompt_rows)], at, ids.len)) |t| break t;
+     };
+     const toks = try a.alloc(u32, n);
+     for (toks) |*x| {
+@@ -129,7 +129,7 @@ fn graphCase(e: *ink.engine.Engine, a: std.mem.Allocator, texts: []const Text, k
+             e.begin(null);
+             var p: usize = 0;
+             pend[i] = while (true) : (p += ink.engine.prompt_rows) {
+-                if (try e.prefillChunk(src[i], p, ink.engine.prompt_rows)) |t| break t;
++                if (try e.prefillChunk(src[i][p..@min(src[i].len, p + ink.engine.prompt_rows)], p, src[i].len)) |t| break t;
+             };
+         }
+     }
+diff --git a/zig/src/families/inkling2/follow.zig b/zig/src/families/inkling2/follow.zig
+index 3daad7ff4..0498ed546 100644
+--- a/zig/src/families/inkling2/follow.zig
++++ b/zig/src/families/inkling2/follow.zig
+@@ -243,7 +243,7 @@ pub const Leader = struct {
+         } else if (start != 0 and start != x.e.pos()) return error.BadChunk;
+         try x.send(.{ .kind = @backingInt(Kind.chunk), .depth = @intCast(start), .a = ids.len, .seed = from orelse 0 }, part);
+         if (from) |id| try x.e.restoreState(id);
+-        return x.e.prefillChunk(ids, start, rows);
++        return x.e.prefillChunk(part, start, ids.len);
+     }
+ 
+     /// Redraw the bound slot's first token under rank 0's grammar mask (`bits`).
+@@ -342,9 +342,12 @@ fn draftStep(e: *Engine, ctx: *Ctx, h: Header, ids: []const u32) !void {
+ 
+ /// A rank other than 0 runs rank 0's steps until it ends (rank 0 decides cancels before it sends a step).
+ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
++    e.following = true;
++    if (e.follow_ids_slice or e.follow_winners) std.log.info("inkling2: rank {d} follows with TF_INKLING2_FOLLOW_IDS_SLICE={d}, TF_INKLING2_FOLLOW_WINNERS_TRIM={d} (host work whose results this rank discards is skipped)", .{ e.w.share.rank, @intFromBool(e.follow_ids_slice), @intFromBool(e.follow_winners) });
+     cuda.tp_watch.sleep(e.io);
+     while (true) {
+         const step = try link.receive();
++        try e.gatheredDeferred(); // receive's synchronize over this rank's stream was the next ordered one
+         const h = step.h;
+         const kind: Kind = @fromBackingInt(@intCast(h.kind));
+         if (kind == .begin or kind == .chunk or kind == .save or kind == .images or kind == .redraw) try e.bind(h.slot);
+@@ -352,13 +355,21 @@ pub fn follow(e: *Engine, link: *Link, ctx: *Ctx) !void {
+             .reserve => try e.reserve(@intCast(h.a)),
+             .begin => e.begin(if (h.flags & 1 != 0) .{ .seed = h.seed, .temperature = h.temperature, .top_p = h.top_p, .min_p = h.min_p, .top_k = h.top_k } else null),
+             .chunk => {
+-                // the prompt's ids past this chunk are not needed here: the chunk's own rows carry its positions
+-                const ids = try e.gpa.alloc(u32, h.a);
+-                defer e.gpa.free(ids);
+-                @memset(ids, 0);
+-                @memcpy(ids[h.depth..][0..step.ids.len], step.ids);
++                // the prompt's ids before and after the chunk's rows are rank 0's alone: the rows carry their
++                // positions, so they are all this pass reads (TF_INKLING2_FOLLOW_IDS_SLICE passes them straight;
++                // without it today's whole-prompt array is still built and zeroed, kept as the measuring arm)
++                var ids: []const u32 = step.ids;
++                var full: ?[]u32 = null;
++                defer if (full) |f| e.gpa.free(f);
++                if (!e.follow_ids_slice) {
++                    const f = try e.gpa.alloc(u32, h.a);
++                    @memset(f, 0);
++                    @memcpy(f[h.depth..][0..step.ids.len], step.ids);
++                    full = f;
++                    ids = f[h.depth..][0..step.ids.len];
++                }
+                 if (h.seed != 0) try e.restoreState(h.seed);
+-                _ = try e.prefillChunk(ids, h.depth, step.ids.len);
++                _ = try e.prefillChunk(ids, h.depth, h.a);
+             },
+             .shared => {
+                 const k = h.depth;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 415ce5d9c..814bbaf2f 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -272,6 +272,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_Q8_PREPACK", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_80 with Q8_TC: the merged decode set reads a load-time byte-permuted copy of each projection's 8-bit codes so the Tensor Core lanes hold their operands directly, the same bits; costs each covered weight's codes bytes again; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MIX_PRE_REUSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_ink2_mix_rows_pre_v1r/v3r keep each softmax numerator expf(l[j] - m) through normalization instead of evaluating it a second time, the same denominator summation order and the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_VISION_SCRATCH_GROW", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the vision tower's scratch and its cuBLASLt workspace grow to the image being encoded, weights resident, and each slot's image rows take their buffer on first use; a text-only load reserves none of them; the same bits; unset or blank is 0: tower scratch sized at load for 4,096 visual tokens and every slot's rows made with its slot)" },
++    .{ .name = "TF_INKLING2_FOLLOW_IDS_SLICE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a following rank passes each prompt chunk's own rows to the prompt pass as a slice with its absolute offset and the prompt's length, instead of building and zeroing a whole-prompt id array per chunk; the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_FOLLOW_WINNERS_TRIM", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a following rank keeps a greedy draw's collective and slot updates but leaves the gathered winners' download and merge to rank 0, checking the gather's error at the next ordered synchronization; the same output ids; unset or blank is 0)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_GRAPHS", .scope = .minimax_m3, .kind = .flag, .forms = "0 or 1 (1 records one-stream decode verify windows as CUDA graphs; default 0)" },
+     .{ .name = "TF_NEMOTRON_RANK", .scope = .nemotron, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index c90022b9c..7029d6ab0 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -148,6 +148,10 @@ const valid = [_]Case{
+     .{ .name = "TF_INKLING2_Q8_PREPACK", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_MIX_PRE_REUSE", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_VISION_SCRATCH_GROW", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_FOLLOW_IDS_SLICE", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_FOLLOW_IDS_SLICE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_FOLLOW_WINNERS_TRIM", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_FOLLOW_WINNERS_TRIM", .raw = "1", .n = 1 },
+     .{ .name = "TF_NEMOTRON_RANK", .raw = "0", .n = 0 },
+     .{ .name = "TF_NEMOTRON_WORLD", .raw = "4294967295", .n = 4294967295 },
+     .{ .name = "TF_NEMOTRON_WIDE_ROUNDS", .raw = "0", .n = 0 },

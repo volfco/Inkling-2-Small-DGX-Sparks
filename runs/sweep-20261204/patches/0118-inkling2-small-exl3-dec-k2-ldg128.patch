@@ -1,0 +1,348 @@
+From 1f1722301bbe614180c03f5be846dd2a46d087cd Mon Sep 17 00:00:00 2001
+From: worker <worker@localhost>
+Date: Sat, 5 Dec 2026 22:06:59 -0800
+Subject: [PATCH 2/2] inkling2: EXL3 decode on one kernel a width, its k tiles
+ read with ldg
+
+tf_exl3_grouped_dec_1{,_si} carry dec_body's switch over every expert width (k2 2..16): 12 of the 15
+arms never run on Inkling 2 Small but cost 100 KB of SASS, 264 scalar LDG.E.NA.CONSTANT and 80
+registers (6 blocks an SM).
+
+TF_INKLING2_EXL3_DEC_FAST=1 launches tf_exl3_grouped_dec_1_k4/_k6/_k8{,_si} instead: one width each,
+so ptxas emits that width's tiles alone (9.6-16 KB, 0 scalar trellis loads, 63-64 registers, 8 blocks an
+SM below 128 rows, where every expert of the projection has the width: Layer.uniform_k2_gu / _d). Their
+k tiles load with ld.global.nc.L1::no_allocate.v4 (LDG.E.NA.128.CONSTANT) into a two-step shared buffer
+instead of the cp.async ring, and at 2 bits (PIECES = 16) a step takes two k tiles so all 32 lanes issue
+one each. The tiles reach shared memory as the same words in the same places, decoded and accumulated
+in the same k order, so z is bit-for-bit the any-width kernel's.
+
+TF_INKLING2_EXL3_DEC_SWZ=0..2 picks those kernels' grid (defaulting to DEC_SWAP's swap), which
+GroupedArgs carries for them alone; the other grouped kernels keep their own grid and their SASS is
+unchanged.
+---
+ zig/kernels/cuda/exl3_experts.cu      | 29 ++++++++++
+ zig/kernels/cuda/exl3_grouped.cuh     |  3 +
+ zig/kernels/cuda/exl3_grouped_dec.cuh | 82 ++++++++++++++++++++++++++-
+ zig/src/cuda/exl3_experts.zig         | 21 ++++++-
+ zig/src/families/inkling2/experts.zig | 32 +++++++++--
+ zig/src/platform/environment.zig      |  2 +
+ zig/src/platform/environment_test.zig |  2 +
+ 7 files changed, 160 insertions(+), 11 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 4d045033f..e0635d4a8 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -444,6 +444,35 @@ extern "C" __global__ void tf_exl3_grouped_dec_1t_si(tf_exl3::GroupedArgs a) {
+     tf_exl3::dec_body<1, GROUPED_LOAD, true>(a, blockIdx.y, blockIdx.x, blockIdx.z);
+ }
+ 
++// TF_INKLING2_EXL3_DEC_SWZ: the width-specialized kernels' grid, a.swz read as the decoded kernel's owner set it (the
++// other kernels keep their own grid, so this only ever runs for the ones below).
++#define TF_EXL3_DEC_GRID(a, u, nblock, zz)                                                            \
++    const int u = a.swz == 0 ? (int)blockIdx.x : a.swz == 1 ? (int)blockIdx.y : (int)blockIdx.z;        \
++    const int nblock = a.swz == 0 ? (int)blockIdx.y : (int)blockIdx.x;                                 \
++    const int zz = a.swz == 2 ? (int)blockIdx.y : (int)blockIdx.z;
++
++// TF_INKLING2_EXL3_DEC_FAST: one width a kernel (Inkling 2 Small's gate/up is 2 bits = k2 4, down 3 or 4 = k2 6 or 8),
++// so ptxas emits that width's k tiles alone: the switch over every width is what made tf_exl3_grouped_dec_1 100 KB with
++// 12 arms nothing launches. The tiles load through ldg128_nc_na instead of the cp.async ring; the sums, the per-tile
++// mma order and the k order are dec_body's, so z is bit-for-bit tf_exl3_grouped_dec_1's. Launch only where every
++// expert of the projection has the width (exl3_experts.Layer.uniform_k2_gu / uniform_k2_d).
++#define TF_EXL3_DEC_K2(K2_)                                                                            \
++    extern "C" __global__ void __launch_bounds__(128, 8) tf_exl3_grouped_dec_1_k##K2_(tf_exl3::GroupedArgs a) { \
++        tf_pdl::enter();                                                                               \
++        TF_EXL3_DEC_GRID(a, u, nblock, zz)                                                             \
++        tf_exl3::dec_body<1, GROUPED_LOAD, false, K2_>(a, u, nblock, zz);                               \
++    }                                                                                                  \
++    extern "C" __global__ void __launch_bounds__(128, 8) tf_exl3_grouped_dec_1_k##K2_##_si(tf_exl3::GroupedArgs a) { \
++        tf_pdl::enter();                                                                               \
++        TF_EXL3_DEC_GRID(a, u, nblock, zz)                                                             \
++        tf_exl3::dec_body<1, GROUPED_LOAD, true, K2_>(a, u, nblock, zz);                                \
++    }
++TF_EXL3_DEC_K2(4)
++TF_EXL3_DEC_K2(6)
++TF_EXL3_DEC_K2(8)
++#undef TF_EXL3_DEC_K2
++#undef TF_EXL3_DEC_GRID
++
+ // Gate and up of one mcg width (4: 2 bits, 6: 3 bits, 8: 4 bits), the softcapped SwiGLU (act_mode 3), 64-member items.
+ template <int K2>
+ __device__ __forceinline__ void prompt_gu_capped(const half* __restrict__ Xg, const half* __restrict__ Xu,
+diff --git a/zig/kernels/cuda/exl3_grouped.cuh b/zig/kernels/cuda/exl3_grouped.cuh
+index f838801ca..85317abc3 100644
+--- a/zig/kernels/cuda/exl3_grouped.cuh
++++ b/zig/kernels/cuda/exl3_grouped.cuh
+@@ -21,6 +21,9 @@ struct GroupedArgs {
+     const int* members; // int32 [nexp_max, maxm], row * 32 + slot, -1 after the last member
+     float* z; // fp32 partials, [(mat * sk + split) * P + p] * N + col
+     int k, n, p, sk, maxm, slots, nexp_max, mats, ns, standard, skip;
++    // The width-specialized decode kernels' grid (TF_INKLING2_EXL3_DEC_SWZ): 0 item on x, 64-column block on y;
++    // 1 block on x, item on y; 2 block on x, zz on y, item on z. The other kernels ignore it.
++    int swz;
+ };
+ 
+ // How a warp reads its k tiles: main's loop, or a tile ahead (sm_120 up); SKIP and STALE are the contract's faults.
+diff --git a/zig/kernels/cuda/exl3_grouped_dec.cuh b/zig/kernels/cuda/exl3_grouped_dec.cuh
+index d1d7e089e..0f95ae8c8 100644
+--- a/zig/kernels/cuda/exl3_grouped_dec.cuh
++++ b/zig/kernels/cuda/exl3_grouped_dec.cuh
+@@ -62,10 +62,84 @@ __device__ __forceinline__ void warp_tiles_ring(const uint32_t* T, int ntiles, i
+     tf_common::cp_wait<0>();
+ }
+ 
++// A 16-byte non-coherent, L1-bypassing load (LDG.E.128.NA.CONSTANT): GB10 measured ldg +12.1% over cp.async on gapped
++// reads and +13.7% contiguous (runs/w4/RESULTS.md), and these tiles are read once.
++__device__ __forceinline__ uint4 ldg128_nc_na(const uint4* p) {
++#if __CUDA_ARCH__ >= 800
++    uint4 v;
++    asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];"
++        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++        : "l"(p));
++    return v;
++#else
++    return *p;
++#endif
++}
++
++// warp_tiles_ring's tiles, sums and k order with ldg128_nc_na loads through a two-step buffer: a step's tiles go to
++// shared by 16-byte pieces, one a lane, so at 2 bits (PIECES = 16) a step takes two k tiles and all 32 lanes issue a
++// load instead of 16. The next step's loads issue before this one decodes, so their latency sits under the mma work.
++template <int CB, int K2, int NT>
++__device__ __forceinline__ void warp_tiles_ldg(const uint32_t* T, int ntiles, int kt0, int nkt, int nt0,
++                                               const half* (&x0)[1], const half* (&x1)[1], const int (&r0)[1],
++                                               const int (&r1)[1], int lane, float (&acc)[1][NT][2][4],
++                                               uint32_t* buf) {
++    constexpr int TW = tile_words<K2>(), LW = lane_words<K2>(), SW = NT * TW, PIECES = SW / 4;
++    constexpr int STEP = 32 / PIECES;  // k tiles a step: 2 at PIECES 16 (2 bits), else 1
++    static_assert(STEP >= 1, "a step covers at least one k tile: PIECES never exceeds 32 at 2, 3 or 4 bits");
++    const bool ok0 = r0[0] >= 0, ok1 = r1[0] >= 0;
++    const size_t kstride = (size_t)ntiles * TW;
++    const uint32_t* tb = T + (size_t)kt0 * kstride + (size_t)nt0 * TW;
++    int word, offset;
++    lane_start<K2>(lane, word, offset);
++    const int lq = lane % PIECES, lt = lane / PIECES;  // this lane's piece of the step's tile lt
++    auto issue = [&](int i) {
++        const int t = i + lt;
++        if (lt >= STEP || t >= nkt) return make_uint4(0u, 0u, 0u, 0u);
++        return ldg128_nc_na(reinterpret_cast<const uint4*>(tb + (size_t)t * kstride) + lq);
++    };
++    auto stash = [&](uint4 v, int i, uint32_t* dst) {  // dst + lt's slot: the step's tile lt, not its absolute index
++        if (lt >= STEP || i + lt >= nkt) return;
++        *reinterpret_cast<uint4*>(dst + lt * SW + 4 * lq) = v;
++    };
++    uint4 next = issue(0);
++    for (int i = 0; i < nkt; i += STEP) {
++        uint32_t* cur = buf + ((i / STEP) & 1) * (STEP * SW);
++        stash(next, i, cur);
++        __syncwarp();  // every lane's pieces of this step landed
++        next = issue(i + STEP);
++#pragma unroll
++        for (int s = 0; s < STEP; ++s) {
++            const int ti = i + s;
++            if (ti >= nkt) break;
++            const uint32_t* st = cur + s * SW;
++            const int k = (kt0 + ti) * 16;
++            uint32_t a[1][4];
++            a[0][0] = ok0 ? *reinterpret_cast<const uint32_t*>(x0[0] + k) : 0u;
++            a[0][1] = ok1 ? *reinterpret_cast<const uint32_t*>(x1[0] + k) : 0u;
++            a[0][2] = ok0 ? *reinterpret_cast<const uint32_t*>(x0[0] + k + 8) : 0u;
++            a[0][3] = ok1 ? *reinterpret_cast<const uint32_t*>(x1[0] + k + 8) : 0u;
++#pragma unroll
++            for (int j = 0; j < NT; ++j) {
++                uint32_t w[LW];
++#pragma unroll
++                for (int l = 0; l < LW; ++l) w[l] = st[j * TW + (word + l) % TW];
++                uint32_t b0[2], b1[2];
++                decode_lane<K2, CB>(w, lane, b0, b1);
++                mma16816(acc[0][j][0], a[0], b0);
++                mma16816(acc[0][j][1], a[0], b1);
++            }
++        }
++        __syncwarp();  // this step's slot is read before it is written again
++    }
++}
++
+ // grouped_body<CB, DEC_NT, DEC_W, LOAD, 1> with the shared sums and the rings in one buffer: the same programs, k order
+ // and fp32 sums, so the same z as tf_exl3_grouped_1 (64 columns a block: grid y n / 64).
+ // SHARED_IN: gate and up share one rotated input per row (x0[r / slots]), eliminating 16x rot_in traffic.
+-template <int CB, int LOAD, bool SHARED_IN = false>
++// K2FIX: 0 keeps the switch over every width; 4, 6 or 8 build one width alone (its ring through warp_tiles_ldg), so
++// the caller must launch it only where every expert of the projection has that width (l.uniform_k2_gu / _d).
++template <int CB, int LOAD, bool SHARED_IN = false, int K2FIX = 0>
+ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock, int zz) {
+     constexpr int NT = DEC_NT, W = DEC_W, M = 16;
+     if (u >= a.ucount[0]) return;
+@@ -112,7 +186,11 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
+ #pragma unroll
+             for (int c = 0; c < 4; ++c) acc[0][i][h][c] = 0.f;
+ 
+-    switch (k2) {
++    if constexpr (K2FIX != 0) {
++        constexpr int TW = tile_words<K2FIX>(), STEP = 32 / (NT * TW / 4);
++        static_assert(2 * STEP * NT * TW <= RING, "the ldg buffer must fit the cp.async ring's shared slice");
++        warp_tiles_ldg<CB, K2FIX, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
++    } else switch (k2) {
+         case 4:
+             warp_tiles_ring<CB, 4, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
+             break;
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index a9c1f5589..2e5fb41b7 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -49,7 +49,7 @@ pub const Layer = struct {
+ 
+ /// A grouped projection kernel on GroupedArgs and the output columns a block covers (grid y: n / cols).
+ /// `pdl`: a dependent launch (cuLaunchKernelEx, programmatic serialization); only for a kernel that waits first.
+-pub const Proj = struct { f: Function, cols: usize, pdl: bool = false, swap: bool = false }; // swap: grid x the column block, y the item
++pub const Proj = struct { f: Function, cols: usize, pdl: bool = false, swz: u8 = 0 }; // swz: the grid, see swzGrid
+ 
+ /// The item plan a call takes: the family's Router, the plan buffer the caller holds, and members an item.
+ pub const Items = struct {
+@@ -307,9 +307,11 @@ pub const Experts = struct {
+         g.add(i32d(l.gu_stride));
+         g.add(std_a);
+         g.add(skip_a);
++        g.add(@as(i32, pg.swz));
+         const gx: u32 = @intCast(nx);
+         const gy: u32 = @intCast(w / pg.cols);
+-        try launch_.launch(pg.f, .{ .grid = .{ .x = if (pg.swap) gy else gx, .y = if (pg.swap) gx else gy, .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pg.pdl }, s, &g);
++        const gz: u32 = @intCast(2 * g_sk * mtu);
++        try launch_.launch(pg.f, .{ .grid = swzGrid(pg.swz, gx, gy, gz), .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pg.pdl }, s, &g);
+ 
+         var ep: launch_.Args = .{};
+         ep.add(sc.z);
+@@ -349,9 +351,11 @@ pub const Experts = struct {
+         dn.add(@as(i32, 0));
+         dn.add(std_a);
+         dn.add(skip_a);
++        dn.add(@as(i32, pd.swz));
+         const dx: u32 = @intCast(nx);
+         const dy: u32 = @intCast(d / pd.cols);
+-        try launch_.launch(pd.f, .{ .grid = .{ .x = if (pd.swap) dy else dx, .y = if (pd.swap) dx else dy, .z = @intCast(d_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pd.pdl }, s, &dn);
++        const dz: u32 = @intCast(d_sk * mtu);
++        try launch_.launch(pd.f, .{ .grid = swzGrid(pd.swz, dx, dy, dz), .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pd.pdl }, s, &dn);
+ 
+         var cb: launch_.Args = .{};
+         cb.add(sc.z);
+@@ -370,6 +374,17 @@ pub const Experts = struct {
+     }
+ };
+ 
++/// The grid a projection launches on (GroupedArgs.swz): 0 the item on x and the column block on y, 1 the column block
++/// on x and the item on y, 2 the column block on x and zz on y. Only the width-specialized decode kernels read the
++/// field; every other grouped kernel ignores it and launches on 0's grid.
++fn swzGrid(swz: u8, items: u32, blocks: u32, zz: u32) launch_.Dim3 {
++    return switch (swz) {
++        0 => .{ .x = items, .y = blocks, .z = zz },
++        1 => .{ .x = blocks, .y = items, .z = zz },
++        else => .{ .x = blocks, .y = zz, .z = items },
++    };
++}
++
+ test "the plan matches experts.py's for known shapes" {
+     try std.testing.expectEqual(@as(u32, 4), try plan(4096, 2048, true)); // GLM_GATEUP
+     try std.testing.expectEqual(@as(u32, 1), try plan(2048, 4096, false)); // GLM_DOWN
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 23ab2a4f4..87e7f829c 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -29,11 +29,17 @@ const prompt_tile = 64;
+ pub const prompt128_from = 3072;
+ const prompt128_tile = 128;
+ 
++/// One decode kernel a width (TF_INKLING2_EXL3_DEC_FAST), indexed as promptWidth's k2 4, 6, 8: the same sums in the
++/// same k order as dec_body, with ptxas emitting that width's tiles alone and reading them with ldg rather than the
++/// cp.async ring (runs/sweep-20261204/patches/0118). `si` is the shared-input gate/up pair.
++const DecK2 = struct { gu: [3]cuda.Function, si: [3]cuda.Function };
++
+ /// The fast mcg kernels in core's exl3_experts image (TF_INKLING2_EXL3_FAST, default 1).
+ const Fast = struct {
+     dec: cuda.Function, // tf_exl3_grouped_dec_1: 64 columns by 16 members, tf_exl3_grouped_1's sums
+     dec_si: cuda.Function, // shared-input gate/up variant (reads x0[r / slots])
+-    dec_swap: bool = false, // TF_INKLING2_EXL3_DEC_SWAP: `dec` is tf_exl3_grouped_dec_1t (grid x the column block)
++    dec_swz: u8 = 0, // TF_INKLING2_EXL3_DEC_SWZ (default: 1 with DEC_SWAP): the grid, see exl3_experts.swzGrid
++    dec_k2: ?DecK2 = null, // TF_INKLING2_EXL3_DEC_FAST: `dec` split into a kernel a width, its tiles read with ldg
+     tail_core: u32 = 0, // TF_INKLING2_EXL3_TAIL_CORE: bit 1 gate/up, bit 2 down on core's 128-column kernel above 16 rows
+     gu: [3]cuda.Function, // the softcapped gate/up prompt kernels at k2 4, 6, 8 (2, 3, 4 bits)
+     dn: [3]cuda.Function, // the down prompt kernels at k2 4, 6, 8
+@@ -46,10 +52,16 @@ const Fast = struct {
+ 
+     fn resolve(m: cuda.Module) !Fast {
+         const swap = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_SWAP", false);
++        const swz = try @import("sys").environment.read(u32, "TF_INKLING2_EXL3_DEC_SWZ", @intFromBool(swap));
++        if (swz > 2) return error.Inkling2Exl3DecSwz;
+         return .{
+-            .dec = try m.function(if (swap) "tf_exl3_grouped_dec_1t" else "tf_exl3_grouped_dec_1"),
+-            .dec_si = try m.function(if (swap) "tf_exl3_grouped_dec_1t_si" else "tf_exl3_grouped_dec_1_si"),
+-            .dec_swap = swap,
++            .dec = try m.function(if (swz == 1) "tf_exl3_grouped_dec_1t" else "tf_exl3_grouped_dec_1"),
++            .dec_si = try m.function(if (swz == 1) "tf_exl3_grouped_dec_1t_si" else "tf_exl3_grouped_dec_1_si"),
++            .dec_swz = @intCast(swz),
++            .dec_k2 = if (try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_FAST", false)) .{
++                .gu = .{ try m.function("tf_exl3_grouped_dec_1_k4"), try m.function("tf_exl3_grouped_dec_1_k6"), try m.function("tf_exl3_grouped_dec_1_k8") },
++                .si = .{ try m.function("tf_exl3_grouped_dec_1_k4_si"), try m.function("tf_exl3_grouped_dec_1_k6_si"), try m.function("tf_exl3_grouped_dec_1_k8_si") },
++            } else null,
+             .tail_core = try @import("sys").environment.read(u32, "TF_INKLING2_EXL3_TAIL_CORE", 0),
+             .gu = .{ try m.function("tf_exl3_prompt_gu_capped_k4"), try m.function("tf_exl3_prompt_gu_capped_k6"), try m.function("tf_exl3_prompt_gu_capped_k8") },
+             .dn = .{ try m.function("tf_exl3_prompt_down_k4"), try m.function("tf_exl3_prompt_down_k6"), try m.function("tf_exl3_prompt_down") },
+@@ -105,6 +117,14 @@ fn promptWidth(k2: u32) ?usize {
+     };
+ }
+ 
++/// TF_INKLING2_EXL3_DEC_FAST's kernel for a projection every expert of which has one width of 2, 3 or 4 bits (`k2` is
++/// the layer's uniform width, 0 when they differ or a width has no kernel): null keeps the any-width `dec` kernels.
++fn decK2(f: Fast, k2: u32, shared_in: bool) ?cuda.Function {
++    const d = f.dec_k2 orelse return null;
++    const i = promptWidth(k2) orelse return null;
++    return if (shared_in) d.si[i] else d.gu[i];
++}
++
+ /// Whether a layer's call of `rows` rows takes the tiled prompt kernels.
+ pub fn promptable(l: ex.Layer, rows: usize) bool {
+     return rows >= prompt_from and l.codebook == .mcg and l.gu_stride == 0 and promptWidth(l.uniform_k2_gu) != null and
+@@ -341,13 +361,13 @@ pub fn runMaybeBf16(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps,
+         if (core & 1 == 0) {
+             const use_si = f.rot_rows != null and l.shared_gu_in;
+             if (use_si) it.rot_rows = f.rot_rows;
+-            it.gu = .{ .f = if (use_si) f.dec_si else f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
++            it.gu = .{ .f = decK2(f, l.uniform_k2_gu, use_si) orelse (if (use_si) f.dec_si else f.dec), .cols = 64, .pdl = e.pdl, .swz = f.dec_swz };
+             if (l.dims % 64 == 0) {
+                 it.g_sk_override = if (rows >= 2) 1 else if (l.dims % 128 == 0) 2 else 1;
+             }
+         }
+         // one row: core's 128-column kernel measured ahead on 3- and 4-bit downs after a 2-bit gate/up
+-        if (rows > 1 and core & 2 == 0) it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
++        if (rows > 1 and core & 2 == 0) it.dn = .{ .f = decK2(f, l.uniform_k2_d, false) orelse f.dec, .cols = 64, .pdl = e.pdl, .swz = f.dec_swz };
+     };
+     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, try carve(l, sc, rows, true), 0, it);
+     return false;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index a2e05f645..ba8462024 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -229,6 +229,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_PROMPT4_FP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: global int4 prompt attention runs Blackwell native FP8 E4M3 m16n8k32, tf_ink2_attn_prompt4_fp8; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT4_PREEXP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: pre-expand each 16K global int4 KV chunk once into idle expert scratch before tf_ink2_attn_prompt4_fp8_preexp; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_TAIL_CORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 3 (bit 1: grouped prompt calls above 16 rows run gate/up on core's 128-column tf_exl3_grouped_1, bit 2: down; the same z; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_EXL3_DEC_SWZ", .scope = .inkling2, .kind = .u32, .forms = "0 to 2 (the width-specialized decode kernels' grid: 0 the item on x and the column block on y, 1 the column block on x and the item on y, 2 the column block on x and zz on y; the same work and sums a CTA; unset or blank is DEC_SWAP's value)" },
++    .{ .name = "TF_INKLING2_EXL3_DEC_FAST", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode experts on one kernel a width, tf_exl3_grouped_dec_1_k4/_k6/_k8 for gate/up and down, their k tiles read with ld.global.nc.L1::no_allocate.v4 and 2-bit tiles two at a step; used only where every expert of the projection has that width and only below 128 rows; the same sums in the same k order; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PLAIN_WAIT", .scope = .inkling2, .kind = .u32, .forms = "a whole round count (DSpark plain_guard: plain rounds after a grant of no drafts before the first probe; each failed probe still doubles the wait up to 128; unset or 0 is the depth rule's 8)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index f26dba122..63cac7770 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -138,6 +138,8 @@ const valid = [_]Case{
+     .{ .name = "TF_MINIMAX_RANK", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_RANK", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_WORLD", .raw = "2", .n = 2 },
++    .{ .name = "TF_INKLING2_EXL3_DEC_FAST", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_EXL3_DEC_SWZ", .raw = "2", .n = 2 },
+     .{ .name = "TF_MINIMAX_WORLD", .raw = "2", .n = 2 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "0", .n = 0 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "1", .n = 1 },
+-- 
+2.56.1
+

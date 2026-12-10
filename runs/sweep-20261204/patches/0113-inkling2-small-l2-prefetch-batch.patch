@@ -1,0 +1,246 @@
+# 0113 inkling2: TF_INKLING2_L2_PREFETCH_BATCH fuses the o-stage L2 prefetch launches. Re-anchored (PI-0113-ORDER)
+# to apply in the image build's numeric order on bare production 6da92592d, BEFORE 0121/0129/0133/0139: the two
+# environment rows sit before TF_INKLING2_L2_STAGE (environment.zig) and at the end of `valid` (environment_test.zig),
+# both untouched by 0121/0129/0133/0139, whose hunks then apply around them. Code hunks byte-identical to the
+# 2026-12-08 rebased patch (.patch.rebased, based on production+0121/0129/0133/0139); only the env anchor rows moved.
+# Fix vs the 2026-12-04 draft (.orig): the host applies
+# 0104's TF_INKLING2_L2_PREFETCH_MAX_BLOCKS cap to each segment and passes blk0 to the kernel (tf_ink2_l2_prefetch2,
+# new int arg); the kernel no longer re-derives an uncapped 8-block split. Unequal segments: grid is blk0+blk1.
+# Misaligned/<16B segment: fallback to the two capped single launches. TF_INKLING2_L2_BATCH_LOG=1 counts launches
+# and o-stage layers (ops.l2NoteForward, logged every 256 forwards) so a profiled arm sees 4 -> 3 launches/layer.
+# Hints only: bits unchanged. .cu is uncompiled here (no nvcc); Zig gate PASS (see runs/impl-20261206/PI-ENGINE-QUEUE.md).
+
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index cae74630d..146926519 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -1118,6 +1118,35 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_l2_prefetch(const char
+     }
+ }
+ 
++// TF_INKLING2_L2_PREFETCH_BATCH (0113, default 0): one side-stream launch for the o stage's two prefetches (the
++// codes and their scales). Blocks [0, blk0) cover segment 0, the rest segment 1; each segment strides its blocks
++// by 16 KiB a thread, as tf_ink2_l2_prefetch does. blk0 is passed by the host, which applies
++// TF_INKLING2_L2_PREFETCH_MAX_BLOCKS to each segment (ops.zig l2Prefetch2) -- the kernel does not re-derive it,
++// so capped and uncapped splits both follow the host's grid. The grid is blk0 + blk1, so segment 1's block count
++// is gridDim.x - blk0; unequal segment sizes need no special case. Hints only: nothing is written, so the bits
++// of every kernel stay as they are.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_l2_prefetch2(const char* __restrict__ p0, long long bytes0,
++                                                                       const char* __restrict__ p1, long long bytes1,
++                                                                       int blk0_i) {
++    constexpr long long kChunk = 16384;
++    const unsigned blk0 = static_cast<unsigned>(blk0_i);
++    const bool seg0 = blockIdx.x < blk0;
++    const char* const p = seg0 ? p0 : p1;
++    const long long bytes = seg0 ? bytes0 : bytes1;
++    const unsigned blk = seg0 ? blockIdx.x : blockIdx.x - blk0;
++    const unsigned nblk = seg0 ? blk0 : gridDim.x - blk0;
++    const long long step = static_cast<long long>(nblk) * blockDim.x * kChunk;
++    for (long long at = (static_cast<long long>(blk) * blockDim.x + threadIdx.x) * kChunk; at < bytes; at += step) {
++        const long long left = bytes - at;
++#if __CUDA_ARCH__ >= 900
++        const unsigned n = static_cast<unsigned>(left < kChunk ? left : kChunk) & ~15u;  // 16-byte multiples
++        if (n) asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(p + at), "r"(n) : "memory");
++#else
++        for (long long o = 0; o < left && o < kChunk; o += 128) asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p + at + o));
++#endif
++    }
++}
++
+ // TF_INKLING2_MIX_PRE: a completed block's mix inputs once, when the block is made. A finished block never changes, so
+ // each row's reciprocal RMS and its dots with every later mix query (the boundary layer's MLP mix, each later layer's
+ // attention and MLP mixes, the final mix) are made here, eight rows a 512-thread block, each query read once for them.
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 3965828bf..a9943dade 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -127,6 +127,7 @@ pub const Engine = struct {
+         const mib = 1 << 20;
+         std.log.info("inkling2: TF_INKLING2_PDL={d}: decode kernels {s}", .{ @intFromBool(lp.pdl), if (lp.pdl) "launch dependent (griddepcontrol, the same bits)" else "launch plain" });
+         if (lp.l2_stage) std.log.info("inkling2: TF_INKLING2_L2_STAGE=1: decode stages each layer's 8-bit o and its router into L2 from the side stream (hints, the same bits)", .{});
++        if (lp.l2_batch) std.log.info("inkling2: TF_INKLING2_L2_PREFETCH_BATCH=1: the o stage's two prefetches go out as one side-stream launch, each segment capped by TF_INKLING2_L2_PREFETCH_MAX_BLOCKS (hints, the same bits)", .{});
+         std.log.info("inkling2: TF_INKLING2_MOE_PIPE={d}: {s}", .{ @intFromBool(e.m.ops.moe_pipe), if (e.m.ops.moe_pipe) "prompt experts exchanges run in row chunks beside their slot combines (the same bits)" else "prompt experts exchanges follow their slot combines" });
+         if (e.m.ops.moe_half) std.log.info("inkling2: TF_INKLING2_MOE_HALF=1: prompt experts swaps run beside the combine of the rank's own rows (the same bits)", .{});
+         std.log.info("inkling2: TF_INKLING2_ROW_REDUCE={d}: {s}", .{ @intFromBool(e.m.ops.row_reduce), if (e.m.ops.row_reduce) "ordered prompt reduces own whole rows (no column split or join, the same bits)" else "ordered prompt reduces own column slices" });
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 268c8f14e..fb85d0464 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -210,10 +210,13 @@ pub const Modules = struct {
+ ///   stream after each layer's experts (beside the experts' exchange, the conv and the next mix), at most half the L2.
+ /// - TF_INKLING2_L2_STAGE (default 0): decode calls stage each layer's 8-bit o (beside prep and attention) and its
+ ///   router (beside the exchange, conv and mlp mix) into L2 from the side stream: hints only, the same bits.
++/// - TF_INKLING2_L2_PREFETCH_BATCH (default 0): the o stage's two prefetches go out as one side-stream launch
++///   (ops.l2Prefetch2, which applies 0104's TF_INKLING2_L2_PREFETCH_MAX_BLOCKS cap to each segment).
+ pub const Launches = struct {
+     pdl: bool = false,
+     l2_prefetch: usize = 0, // bytes a layer's q prefetch takes at most (0: off)
+     l2_stage: bool = false, // TF_INKLING2_L2_STAGE: decode calls stage o and the router into L2 from the side stream
++    l2_batch: bool = false, // TF_INKLING2_L2_PREFETCH_BATCH: the o stage's two prefetches in one launch
+     l2: usize = 0, // the device's L2 bytes
+     persisting_l2: usize = 0, // its most L2 set-aside for persisting lines (logged; the prefetch sets none aside)
+ 
+@@ -235,6 +238,7 @@ pub const Launches = struct {
+             .pdl = sm90 and try env.read(bool, "TF_INKLING2_PDL", true),
+             .l2_prefetch = if (pf) l2 / 2 else 0,
+             .l2_stage = sm90 and try env.read(bool, "TF_INKLING2_L2_STAGE", false),
++            .l2_batch = sm90 and try env.read(bool, "TF_INKLING2_L2_PREFETCH_BATCH", false),
+             .l2 = l2,
+             .persisting_l2 = attr(d, dev, .max_persisting_l2_cache_size),
+         };
+@@ -1315,8 +1319,14 @@ pub const Forward = struct {
+                 .q8 => |q| {
+                     try sd.fork.record(s);
+                     try sd.stream.wait(sd.fork);
+-                    try ops.l2Prefetch(k, sd.stream, q.codes, @as(usize, q.n) * q.k);
+-                    try ops.l2Prefetch(k, sd.stream, q.scale, @as(usize, q.n) * (q.k / ops.q8_group) * 4);
++                    const codes_bytes = @as(usize, q.n) * q.k;
++                    const scale_bytes = @as(usize, q.n) * (q.k / ops.q8_group) * 4;
++                    if (f.m.launches.l2_batch) {
++                        try ops.l2Prefetch2(k, sd.stream, q.codes, codes_bytes, q.scale, scale_bytes);
++                    } else {
++                        try ops.l2Prefetch(k, sd.stream, q.codes, codes_bytes);
++                        try ops.l2Prefetch(k, sd.stream, q.scale, scale_bytes);
++                    }
+                 },
+                 else => {},
+             };
+@@ -1445,6 +1455,7 @@ pub const Forward = struct {
+             } else if (pending) |cmb| (if (k.moe_half) try f.halfReduce(cmb, n, b.moe, b.ao) else try f.pipedReduce(cmb, n, b.moe, b.ao)) else try f.summed(b.moe, n, b.ao);
+             try ops.conv(k, s, .{ .hist = histAt(hs, i, 3), .x = mo.x, .parts = mo.parts, .part_stride = mo.stride, .x_bf16 = @intFromBool(mo.bf16), .state = cv[3], .w = l.mlp_conv, .resid = b.resid, .out = b.x, .round_in = @intFromBool(!mo.bf16), .c = @intCast(h), .rows = @intCast(n), .mode = 2, .segs = conv_segs, .state_stride = @intCast(3 * h) }, streams);
+         }
++        ops.l2NoteForward(); // TF_INKLING2_L2_BATCH_LOG=1: periodic launch-count totals (no-op otherwise)
+         if (f.taps) |t| if (t.prenorm48) try f.tap(t, b.x, n, tap_layers.len - 1);
+         if (f.skip_logits and f.taps == null) return; // nothing draws from this call's rows
+         var fm: ops.MixArgs = .{ .partial = b.x, .query = f.w.out_query, .out = b.normed, .n_blocks = @intCast(nb), .partial_bf16 = 1, .nq = 1, .rows = @intCast(n), .c = @intCast(h), .eps = c.eps };
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 37692a72f..2218125ca 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -118,6 +118,7 @@ pub const Kernels = struct {
+     sum_round: cuda.Function,
+     join_cols: cuda.Function,
+     l2_prefetch: cuda.Function, // tf_ink2_l2_prefetch: TF_INKLING2_L2_PREFETCH's bulk L2 prefetch of a static weight
++    l2_prefetch2: cuda.Function, // tf_ink2_l2_prefetch2: L2_STAGE's two o prefetches in one launch (L2_PREFETCH_BATCH)
+     /// TF_INKLING2_PDL (Modules.load sets it): mix, rowdot, q8dot, route and conv launch dependent (ops.cu waits first).
+     pdl: bool = false,
+ 
+@@ -195,6 +196,7 @@ pub const Kernels = struct {
+             .sum_round = try mod.function("tf_ink2_sum_round_bf16"),
+             .join_cols = try mod.function("tf_ink2_join_cols_bf16"),
+             .l2_prefetch = try mod.function("tf_ink2_l2_prefetch"),
++            .l2_prefetch2 = try mod.function("tf_ink2_l2_prefetch2"),
+         };
+     }
+ 
+@@ -585,6 +587,43 @@ fn l2PrefetchMaxBlocks() usize {
+     return v;
+ }
+ 
++/// TF_INKLING2_L2_PREFETCH_BATCH counters, counted only under TF_INKLING2_L2_BATCH_LOG=1 (a cached getenv read,
++/// the round_profile idiom; the fetchAdd itself is the only cost when on). They let a profiled arm confirm the
++/// o stage's launches per layer fall 4 -> 3 (o codes + o scales + router -> batched o + router) without nsys.
++var l2_batch_log_cache: ?bool = null;
++fn l2BatchLog() bool {
++    if (l2_batch_log_cache) |v| return v;
++    const v = blk: {
++        const s = std.c.getenv("TF_INKLING2_L2_BATCH_LOG") orelse break :blk false;
++        break :blk std.mem.eql(u8, std.mem.span(s), "1");
++    };
++    l2_batch_log_cache = v;
++    return v;
++}
++
++pub var l2_prefetch_launches = std.atomic.Value(u64).init(0); // every l2Prefetch/l2Prefetch2 kernel launch
++pub var l2_batch_layers = std.atomic.Value(u64).init(0); // o-stage layers seen by l2Prefetch2 (batched or fallen back)
++pub var l2_batch_fallbacks = std.atomic.Value(u64).init(0); // of those, the ones that took the two-launch fallback
++
++pub fn l2BatchLogEnabled() bool {
++    return l2BatchLog();
++}
++
++var l2_log_calls = std.atomic.Value(u64).init(0);
++
++/// Called once at the end of a forward's layer loop (forward.zig). Under TF_INKLING2_L2_BATCH_LOG=1, logs the
++/// cumulative launch/layer/fallback totals every 256 forwards: deltas between lines give launches a layer
++/// (4 with separate o+router, 3 batched, plus the q prefetch when TF_INKLING2_L2_PREFETCH=1).
++pub fn l2NoteForward() void {
++    if (!l2BatchLog()) return;
++    const c = l2_log_calls.fetchAdd(1, .monotonic) + 1;
++    if (c % 256 == 0) std.log.info("inkling2 L2 batch: {d} prefetch launches, {d} o-stage layers ({d} fallbacks), {d} forwards", .{ l2_prefetch_launches.load(.monotonic), l2_batch_layers.load(.monotonic), l2_batch_fallbacks.load(.monotonic), c });
++}
++
++fn l2CountLaunch() void {
++    if (l2BatchLog()) _ = l2_prefetch_launches.fetchAdd(1, .monotonic);
++}
++
+ /// `bytes` of a static weight at `ptr` into L2 (tf_ink2_l2_prefetch, TF_INKLING2_L2_PREFETCH): a plain launch of 16 KiB
+ /// bulk prefetches a thread, `bytes` rounded down to 16 (hints: no kernel's bits change). The grid is capped by
+ /// TF_INKLING2_L2_PREFETCH_MAX_BLOCKS (unset or 0 is 8).
+@@ -595,9 +634,40 @@ pub fn l2Prefetch(k: *const Kernels, s: cuda.Stream, ptr: u64, bytes: usize) !vo
+     a.add(@as(i64, @intCast(bytes)));
+     const threads: usize = 256;
+     const blocks = @max(1, @min(l2PrefetchMaxBlocks(), std.math.divCeil(usize, bytes, threads * 16384) catch unreachable));
++    l2CountLaunch();
+     try go(k.l2_prefetch, s, .{ .x = @intCast(blocks) }, @intCast(threads), &a);
+ }
+ 
++/// One side-stream launch prefetching two static weights into L2 (tf_ink2_l2_prefetch2,
++/// TF_INKLING2_L2_PREFETCH_BATCH): the o stage's codes and scales. The host applies 0104's cap to each segment
++/// separately (blk0/blk1 below, the same rule l2Prefetch uses) and passes the actual split to the kernel; the
++/// kernel never re-derives it. A segment under 16 bytes or misaligned falls back to the two capped l2Prefetch
++/// calls (each guards itself), so unequal segment sizes take the batched launch whenever both are eligible.
++/// Hints only: the same bits.
++pub fn l2Prefetch2(k: *const Kernels, s: cuda.Stream, ptr0: u64, bytes0: usize, ptr1: u64, bytes1: usize) !void {
++    if (l2BatchLog()) _ = l2_batch_layers.fetchAdd(1, .monotonic);
++    if (bytes0 < 16 or ptr0 % 16 != 0 or bytes1 < 16 or ptr1 % 16 != 0) {
++        if (l2BatchLog()) _ = l2_batch_fallbacks.fetchAdd(1, .monotonic);
++        try l2Prefetch(k, s, ptr0, bytes0);
++        try l2Prefetch(k, s, ptr1, bytes1);
++        return;
++    }
++    var a: cuda.Args = .{};
++    a.add(ptr0);
++    a.add(@as(i64, @intCast(bytes0)));
++    a.add(ptr1);
++    a.add(@as(i64, @intCast(bytes1)));
++    const threads: usize = 256;
++    const per = threads * 16384; // ops.cu's kPerBlock
++    const cap = l2PrefetchMaxBlocks();
++    const blk0 = @max(1, @min(cap, std.math.divCeil(usize, bytes0, per) catch unreachable));
++    const blk1 = @max(1, @min(cap, std.math.divCeil(usize, bytes1, per) catch unreachable));
++    a.add(@as(i32, @intCast(blk0)));
++    const launch_blocks = @as(u32, @intCast(blk0 + blk1));
++    l2CountLaunch();
++    try go(k.l2_prefetch2, s, .{ .x = launch_blocks }, @intCast(threads), &a);
++}
++
+ /// tanh(x / cap) * cap over `n` fp32 logits in place.
+ pub fn softcap(k: *const Kernels, s: cuda.Stream, x: u64, n: usize, cap: f32) !void {
+     var a: cuda.Args = .{};
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index bb18ae7fd..605bb8594 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -257,6 +257,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_Q8_TC", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_80: single-pass Tensor Core int8 GEMM for 1..16 decode rows and fused q/gate/r/k/v set; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_TOP1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 with Q8_TC on all-greedy verify batches: fuse post-softcap tile top-1 into lm_head epilogue and batch greedy gather; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_GLOBAL_POOL_TOKENS", .scope = .inkling2, .kind = .u32, .forms = "total pooled global KV tokens shared across all slots in 1024-token pages (int4 KV cache; 0 = legacy contiguous per-slot global KV)" },
++    .{ .name = "TF_INKLING2_L2_PREFETCH_BATCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the layer's 8-bit o codes and scales are prefetched into L2 in one side-stream launch instead of two, each segment capped by TF_INKLING2_L2_PREFETCH_MAX_BLOCKS; hints only, the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_L2_BATCH_LOG", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: count L2 prefetch launches and batched o-stage layers in ops.zig and log the totals at the end of each decode forward, e.g. to confirm 4 -> 3 launches a layer; hints and counters only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_STAGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls stage each layer's 8-bit o and its router into L2 from the side stream in windows that move little memory; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_PREFETCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls prefetch the next layer's 8-bit q weight into L2 from the side stream after each layer's experts, at most half the L2; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_PREFETCH_MAX_BLOCKS", .scope = .inkling2, .kind = .u32, .forms = "a whole block count from 0 to 4294967295 (hints only, no numeric change; 1 to 64 caps the L2 prefetch launch's grid, more clamps to 64; unset or 0 is 8)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index f26dba122..1e783d116 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -282,6 +282,8 @@ const valid = [_]Case{
+     .{ .name = "TF_DSV41_CALIB_DEEP_REPS", .raw = "1", .n = 1 },
+     .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .raw = " 600000 ", .n = 600000 },
+     .{ .name = "TF_DSV41_CALIB_BUDGET_MS", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_L2_PREFETCH_BATCH", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_L2_BATCH_LOG", .raw = "1", .n = 1 },
+ };
+ 
+ test "environment: valid forms remain raw numbers before existing consumer clamps and defaults" {

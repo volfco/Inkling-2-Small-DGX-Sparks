@@ -1,0 +1,347 @@
+From 121d63a55a5a7326de4bb98e997b98c0d5e49046 Mon Sep 17 00:00:00 2001
+From: colum <noreply@localhost>
+Date: Sun, 6 Dec 2026 19:48:31 -0800
+Subject: [PATCH] 0131 inkling2: prepack the merged decode set's Q8 codes for
+ direct MMA operand loads
+
+The merged decode projections (tf_ink2_q8_tc_set{,_m2}, patches/0051's q8TcCore) stage every 128-byte
+weight group through warp-local shared memory: two 128-bit __ldg loads per (column, group) are written to
+smem, the warp syncs, and each lane re-reads the two uint16 pairs its m16n8k16 B fragment needs. The round
+trip exists only to re-form 2-byte pairs from 16-byte loads. The x1 profile
+(runs/review-20261205/wall-x1.txt) prices tf_ink2_q8_tc_set at 6.31 ms on the chain of a 48.50 ms round;
+10% of that is 0.63 ms a round.
+
+TF_INKLING2_Q8_PREPACK=1 (default 0) runs a load-time byte permutation (tf_ink2_q8_prepack) on the merged
+set's five Q8 weights (q, gate, r, k, v), keeping a second codes layout per weight, and q8TcSet launches
+tf_ink2_q8_tc_set{,_m2}_pk, whose lanes read their pairs straight from the same two 128-bit loads: no smem
+write, no __syncwarp, no re-read. The permutation is a bijection of each 128-byte group that places exactly
+the bytes today's kernel reads as row16[kt*8+t] and row16[kt*8+4+t] at the load slots (16*t+2*kt and
+64+16*t+2*kt). The int8 codes, the FP32 scales, the MMA order and the warp-sum order are unchanged.
+
+Bit-expectation: bit-exact (byte-compare all five projection outputs at rows 1/3/4/8/16/17/32, the item's
+gate). The weight load addresses and sizes are unchanged, so DRAM sectors are identical; the cost is the
+second layout's resident bytes (each covered weight's codes again) and one one-shot load-time pass.
+Default off = today's behavior bit-for-bit: no allocation, no permutation, the same kernels and dispatch.
+---
+ zig/kernels/cuda/inkling2/ops.cu           | 81 +++++++++++++++++++---
+ zig/src/families/inkling2/forward.zig      |  5 +-
+ zig/src/families/inkling2/ops.zig          | 30 ++++++--
+ zig/src/families/inkling2/pack_weights.zig | 35 ++++++++--
+ zig/src/platform/environment.zig           |  1 +
+ zig/src/platform/environment_test.zig      |  1 +
+ 6 files changed, 133 insertions(+), 20 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index cae74630d..ba5afe92e 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -1498,7 +1498,7 @@ union Q8TcSmem {
+     float red[8][MT * 16][16];
+ };
+ 
+-template <bool OUT_BF16, bool CAP = false, bool TOP1 = false, int MT = 1>
++template <bool OUT_BF16, bool CAP = false, bool TOP1 = false, int MT = 1, bool PACKED = false>
+ __device__ __forceinline__ void q8TcCore(const uint16_t* __restrict__ x, const int8_t* __restrict__ W,
+                                          const float* __restrict__ scale, void* __restrict__ out,
+                                          int rows, int J, int C, int c0, Q8TcSmem<MT>& sh,
+@@ -1544,18 +1544,35 @@ __device__ __forceinline__ void q8TcCore(const uint16_t* __restrict__ x, const i
+             const float s = ok ? __ldg(scale + static_cast<size_t>(col) * ng + grp) : 0.0f;
+             const uint4 u0 = ok ? __ldg(reinterpret_cast<const uint4*>(wp + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
+             const uint4 u1 = ok ? __ldg(reinterpret_cast<const uint4*>(wp + 64 + t * 16)) : make_uint4(0u, 0u, 0u, 0u);
+-            uint4* dst = reinterpret_cast<uint4*>(sh.wsh[warp][g]);
+-            dst[t] = u0;
+-            dst[4 + t] = u1;
+-            __syncwarp();
+-            const uint16_t* row16 = reinterpret_cast<const uint16_t*>(sh.wsh[warp][g]);
++            uint16_t pr[2][8]; // this lane's (p0, p1) k pairs in kt order
++            if constexpr (PACKED) {
++                // TF_INKLING2_Q8_PREPACK's codes hold the pairs where the 128-bit loads land: read them in place
++                const uint32_t w0[4] = { u0.x, u0.y, u0.z, u0.w };
++                const uint32_t w1[4] = { u1.x, u1.y, u1.z, u1.w };
++#pragma unroll
++                for (int kt = 0; kt < 8; ++kt) {
++                    pr[0][kt] = static_cast<uint16_t>(w0[kt >> 1] >> (16 * (kt & 1)));
++                    pr[1][kt] = static_cast<uint16_t>(w1[kt >> 1] >> (16 * (kt & 1)));
++                }
++            } else {
++                uint4* dst = reinterpret_cast<uint4*>(sh.wsh[warp][g]);
++                dst[t] = u0;
++                dst[4 + t] = u1;
++                __syncwarp();
++                const uint16_t* row16 = reinterpret_cast<const uint16_t*>(sh.wsh[warp][g]);
++#pragma unroll
++                for (int kt = 0; kt < 8; ++kt) {
++                    pr[0][kt] = row16[kt * 8 + t];
++                    pr[1][kt] = row16[kt * 8 + 4 + t];
++                }
++            }
+             float f[MT][4];
+ #pragma unroll
+             for (int m = 0; m < MT; ++m) f[m][0] = f[m][1] = f[m][2] = f[m][3] = 0.0f;
+ #pragma unroll
+             for (int kt = 0; kt < 8; ++kt) {
+-                const uint32_t p0 = row16[kt * 8 + t];
+-                const uint32_t p1 = row16[kt * 8 + 4 + t];
++                const uint32_t p0 = pr[0][kt];
++                const uint32_t p1 = pr[1][kt];
+                 const uint32_t b0 = q8_i8x2_bf16x2(p0);
+                 const uint32_t b1 = q8_i8x2_bf16x2(p1);
+ #pragma unroll
+@@ -1630,6 +1647,25 @@ __device__ __forceinline__ void q8TcCore(const uint16_t* __restrict__ x, const i
+ }
+ }  // namespace
+ 
++// TF_INKLING2_Q8_PREPACK: load-time byte permutation of an int8 [n, k] codes weight (k % 128 == 0) for the
++// tf_ink2_q8_tc_set{,_m2}_pk lanes. Within each 128-byte group, lane t's m16n8k16 k pairs (2 bytes at group
++// offsets 16*kt + 2*t and 16*kt + 8 + 2*t) move to 16*t + 2*kt and 64 + 16*t + 2*kt, where the same two 128-bit
++// weight loads (wp + t*16, wp + 64 + t*16) already land. A bijection of each group's 128 bytes: codes, scales,
++// the MMA order and the warp sums are unchanged (bit-exact against the smem-staged kernels).
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_prepack(const int8_t* __restrict__ W,
++                                                                    int8_t* __restrict__ P, long long groups) {
++    const long long q = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
++    if (q >= groups * 32) return;
++    const int kt = static_cast<int>(q & 7), t = static_cast<int>(q >> 3) & 3;
++    const int8_t* s = W + (q >> 5) * 128;
++    int8_t* d = P + (q >> 5) * 128;
++    const int s0 = 16 * kt + 2 * t, d0 = 16 * t + 2 * kt;
++    d[d0] = s[s0];
++    d[d0 + 1] = s[s0 + 1];
++    d[d0 + 64] = s[s0 + 8];
++    d[d0 + 65] = s[s0 + 9];
++}
++
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_bf16(const uint16_t* __restrict__ x,
+                                                                      const int8_t* __restrict__ W,
+                                                                      const float* __restrict__ scale,
+@@ -1791,6 +1827,35 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_set_m2(const Q8S
+         q8TcCore<false, false, false, 2>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, c0, sh);
+ }
+ 
++// The set over tf_ink2_q8_prepack's codes layout: the same bits, without the smem write, warp sync and re-read.
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_set_pk(const Q8Set a) {
++    __shared__ __align__(16) Q8TcSmem<1> sh;
++    tf_pdl::enter();
++    const int b = static_cast<int>(blockIdx.x);
++    int m = 0;
++#pragma unroll
++    for (int i = 1; i < kQ8Set; ++i) if (i < a.n && b >= a.start[i]) m = i;
++    const int c0 = (b - a.start[m]) * 16;
++    if (a.out_bf16[m])
++        q8TcCore<true, false, false, 1, true>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, c0, sh);
++    else
++        q8TcCore<false, false, false, 1, true>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, c0, sh);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_set_pk_m2(const Q8Set a) {
++    __shared__ __align__(16) Q8TcSmem<2> sh;
++    tf_pdl::enter();
++    const int b = static_cast<int>(blockIdx.x);
++    int m = 0;
++#pragma unroll
++    for (int i = 1; i < kQ8Set; ++i) if (i < a.n && b >= a.start[i]) m = i;
++    const int c0 = (b - a.start[m]) * 16;
++    if (a.out_bf16[m])
++        q8TcCore<true, false, false, 2, true>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, c0, sh);
++    else
++        q8TcCore<false, false, false, 2, true>(a.x[m], a.W[m], a.scale[m], a.out[m], a.rows, a.J[m], a.C, c0, sh);
++}
++
+ // Router picks per row from raw pre-sigmoid fp32 logits (after cuBLASLt BF16->F32 router GEMM): applies sigmoid
+ // before bias addition and weight normalization.
+ extern "C" __global__ void __launch_bounds__(512) tf_ink2_topk_sig(const float* __restrict__ logits,
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 8c167a6b3..98b594fdc 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1440,12 +1440,13 @@ pub const Forward = struct {
+             }
+             // TF_INKLING2_L2_PREFETCH: the next layer's 8-bit q into L2 from the side stream, beside this layer's
+             // exchange, conv and the next mix (the next layer's r, k and v on the side stream follow it, and their
+-            // join brings it back to the main stream before the q projection's end)
++            // join brings it back to the main stream before the q projection's end). With TF_INKLING2_Q8_PREPACK
++            // the merged set reads the permuted copy: prefetch that one.
+             if (f.decode and f.m.launches.l2_prefetch > 0 and i + 1 < f.w.layers.len) switch (f.w.layers[i + 1].attn.q) {
+                 .q8 => |q| {
+                     try sd.fork.record(s);
+                     try sd.stream.wait(sd.fork);
+-                    try ops.l2Prefetch(k, sd.stream, q.codes, @min(@as(usize, q.n) * q.k, f.m.launches.l2_prefetch));
++                    try ops.l2Prefetch(k, sd.stream, if (q.prepacked != 0) q.prepacked else q.codes, @min(@as(usize, q.n) * q.k, f.m.launches.l2_prefetch));
+                 },
+                 else => {},
+             };
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index e7eb18ab1..1dd794286 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -101,6 +101,9 @@ pub const Kernels = struct {
+     q8_tc_f32_cap: [2]cuda.Function,
+     q8_tc_top1_cap: [2]cuda.Function,
+     q8_tc_set: [2]cuda.Function,
++    q8_prepack: bool, // TF_INKLING2_Q8_PREPACK (default off): the merged set reads a load-time permuted codes copy
++    q8_prepack_fn: cuda.Function, // tf_ink2_q8_prepack: that permutation, run once per weight at load
++    q8_tc_set_pk: [2]cuda.Function, // tf_ink2_q8_tc_set{,_m2}_pk: q8_tc_set over prepacked codes
+     top1_parts: cuda.Function,
+     q8_fixed: ?[12]cuda.Function = null, // TF_INKLING2_Q8_FIXED: r8_c2 at 5..8 rows, r16_c2 at 9..16, rows fixed
+     q8_dense_x: ?cuda.Function = null, // TF_INKLING2_Q8_DENSE_X: r4_c2 with full block rows on the fixed-count body
+@@ -180,6 +183,9 @@ pub const Kernels = struct {
+             .q8_tc_f32_cap = .{ try mod.function("tf_ink2_q8_tc_f32_cap"), try mod.function("tf_ink2_q8_tc_f32_cap_m2") },
+             .q8_tc_top1_cap = .{ try mod.function("tf_ink2_q8_tc_top1_cap"), try mod.function("tf_ink2_q8_tc_top1_cap_m2") },
+             .q8_tc_set = .{ try mod.function("tf_ink2_q8_tc_set"), try mod.function("tf_ink2_q8_tc_set_m2") },
++            .q8_prepack = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_PREPACK", false) and try d.currentCapability() >= 80,
++            .q8_prepack_fn = try mod.function("tf_ink2_q8_prepack"),
++            .q8_tc_set_pk = .{ try mod.function("tf_ink2_q8_tc_set_pk"), try mod.function("tf_ink2_q8_tc_set_pk_m2") },
+             .top1_parts = try mod.function("tf_ink2_top1_parts"),
+             .q8_merge = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_MERGE", true),
+             .route = try mod.function("tf_ink2_route"),
+@@ -324,8 +330,9 @@ pub fn fp8Rows(k: *const Kernels, s: cuda.Stream, w: u64, codes: u64, scale: u64
+ }
+ 
+ /// An 8-bit [n, k] weight (TF_INKLING2_DENSE_FP8 / TF_INKLING2_HEAD_FP8, bf16 freed at load): int8 codes [n, k] and
+-/// an fp32 scale a 128-column group [n, k / 128] (amax / 127). k % 128 == 0.
+-pub const Q8Linear = struct { codes: u64, scale: u64, n: u32, k: u32 };
++/// an fp32 scale a 128-column group [n, k / 128] (amax / 127). k % 128 == 0. `prepacked` (0: none) is a second
++/// copy at TF_INKLING2_Q8_PREPACK's load-time permutation (bit-exact), read only by q8TcSet's _pk kernels.
++pub const Q8Linear = struct { codes: u64, scale: u64, n: u32, k: u32, prepacked: u64 = 0 };
+ 
+ pub const q8_group = 128;
+ 
+@@ -378,11 +385,14 @@ pub fn q8dotSet(k: *const Kernels, s: cuda.Stream, calls: []const Q8Call) !void
+ pub fn q8TcSet(k: *const Kernels, s: cuda.Stream, rows: usize, calls: []const Q8Call) !void {
+     if (rows == 0 or rows > q8_tc_rows_max or calls.len == 0 or calls.len > 5) return error.Inkling2Fp8Rows;
+     var m: Q8Set = .{ .n = @intCast(calls.len), .rows = @intCast(rows), .c = @intCast(calls[0].w.k) };
++    // TF_INKLING2_Q8_PREPACK: the prepacked codes when every call carries one (the same bits from codes otherwise)
++    var prepacked = k.q8_prepack;
++    for (calls) |c| prepacked = prepacked and c.w.prepacked != 0;
+     var blocks: u32 = 0;
+     for (calls, 0..) |c, i| {
+         if (c.w.k != calls[0].w.k or c.w.k % q8_group != 0) return error.Inkling2Fp8Rows;
+         m.x[i] = c.x;
+-        m.w[i] = c.w.codes;
++        m.w[i] = if (prepacked) c.w.prepacked else c.w.codes;
+         m.scale[i] = c.w.scale;
+         m.out[i] = c.out;
+         m.j[i] = @intCast(c.w.n);
+@@ -393,7 +403,19 @@ pub fn q8TcSet(k: *const Kernels, s: cuda.Stream, rows: usize, calls: []const Q8
+     m.start[calls.len] = @intCast(blocks);
+     var a: cuda.Args = .{};
+     a.add(m);
+-    try goDep(k, k.q8_tc_set[@intFromBool(rows > 16)], s, .{ .x = blocks, .y = 1 }, 256, &a);
++    const set = if (prepacked) k.q8_tc_set_pk else k.q8_tc_set;
++    try goDep(k, set[@intFromBool(rows > 16)], s, .{ .x = blocks, .y = 1 }, 256, &a);
++}
++
++/// `w`'s int8 codes permuted into `out` at load (TF_INKLING2_Q8_PREPACK): each 128-byte group's bytes move so
++/// q8TcSet's _pk lanes read their m16n8k16 pairs straight from the 128-bit weight loads (the same bits).
++pub fn q8Prepack(k: *const Kernels, s: cuda.Stream, w: Q8Linear, out: u64) !void {
++    if (w.k % q8_group != 0) return error.Inkling2Fp8Rows;
++    const groups: i64 = @intCast(@as(usize, w.n) * (w.k / q8_group));
++    var a: cuda.Args = .{};
++    for ([_]u64{ w.codes, out }) |v| a.add(v);
++    a.add(groups);
++    try go(k.q8_prepack_fn, s, .{ .x = @intCast(@divTrunc(groups * 32 + 255, 256)) }, 256, &a);
+ }
+ 
+ /// Fused Q8 Tensor Core FP32 GEMM + logit softcap (tanh(x / cap) * cap) for 1..32 rows (eliminates tf_ink2_softcap).
+diff --git a/zig/src/families/inkling2/pack_weights.zig b/zig/src/families/inkling2/pack_weights.zig
+index 0436ee1aa..b1e341e95 100644
+--- a/zig/src/families/inkling2/pack_weights.zig
++++ b/zig/src/families/inkling2/pack_weights.zig
+@@ -201,8 +201,9 @@ pub const Weights = struct {
+         try s.synchronize();
+     }
+ 
+-    /// A bf16 Linear as int8 codes and group scales on `s`; its bf16 buffer is freed once the stream drains.
+-    fn toQ8(w: *Weights, k: *const ops.Kernels, s: cuda.Stream, lin: Linear) !Linear {
++    /// A bf16 Linear as int8 codes and group scales on `s`; its bf16 buffer is freed once the stream drains. With
++    /// `pack` (TF_INKLING2_Q8_PREPACK) a second codes copy takes the merged decode set's TC-lane permutation.
++    fn toQ8(w: *Weights, k: *const ops.Kernels, s: cuda.Stream, lin: Linear, pack: bool) !Linear {
+         const b = switch (lin) {
+             .bf16 => |x| x,
+             else => return error.Inkling2Fp8Weights,
+@@ -213,10 +214,20 @@ pub const Weights = struct {
+         errdefer buf.free();
+         try ops.q8Rows(k, s, b.ptr, buf.ptr, buf.ptr + codes, b.n, b.k);
+         try s.synchronize();
++        var q8 = ops.Q8Linear{ .codes = buf.ptr, .scale = buf.ptr + codes, .n = b.n, .k = b.k };
++        if (pack and k.q8_prepack) {
++            var p = try cuda.DeviceBuffer.alloc(w.d, @as(usize, b.n) * b.k);
++            errdefer p.free();
++            try ops.q8Prepack(k, s, q8, p.ptr);
++            try s.synchronize();
++            try w.buffers.append(w.gpa, p);
++            w.bytes += p.len;
++            q8.prepacked = p.ptr;
++        }
+         try w.buffers.append(w.gpa, buf);
+         w.bytes += buf.len;
+         w.drop(b.ptr);
+-        return .{ .q8 = .{ .codes = buf.ptr, .scale = buf.ptr + codes, .n = b.n, .k = b.k } };
++        return .{ .q8 = q8 };
+     }
+ 
+     /// Free the buffer `put` made at `ptr` (a weight now held another way).
+@@ -233,10 +244,11 @@ pub const Weights = struct {
+         unreachable; // every Linear's bf16 rows came from put
+     }
+ 
+-    /// The layer's projections as 8-bit weights (TF_INKLING2_DENSE_FP8), their bf16 rows freed.
++    /// The layer's projections as 8-bit weights (TF_INKLING2_DENSE_FP8), their bf16 rows freed. The merged decode
++    /// set's five (q, k, v, r, gate; not o) take TF_INKLING2_Q8_PREPACK's second codes layout at load.
+     fn layerToQ8(w: *Weights, k: *const ops.Kernels, s: cuda.Stream, l: *Layer) !void {
+         const a = &l.attn;
+-        inline for (q8_order) |name| @field(a, name) = try w.toQ8(k, s, @field(a, name));
++        inline for (q8_order) |name| @field(a, name) = try w.toQ8(k, s, @field(a, name), !std.mem.eql(u8, name, "o"));
+     }
+ 
+     fn put(ctx: *anyopaque, bytes: []const u8) anyerror!u64 {
+@@ -527,7 +539,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
+     if (bf16_dense) {
+         const head_t = try L.expect("unembed.weight", .{}, .bf16, &.{ padded, c.hidden });
+         w.head = .{ .bf16 = .{ .ptr = try L.rows(head_t, v.lo, v.hi), .n = @intCast(v.len()), .k = c.hidden } };
+-        if (w.head_fp8) w.head = try w.toQ8(f8.k.?, stream, w.head);
++        if (w.head_fp8) w.head = try w.toQ8(f8.k.?, stream, w.head, false);
+     } else {
+         w.head = .{ .exl3 = try exl3.linear(gpa, &ck, L.sink, prefix ++ "unembed", padded, c.hidden, if (w.share.whole()) .whole else .{ .cols = v }) };
+     }
+@@ -535,6 +547,17 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
+         p.pack.end(); // every weight buffer is placed; later allocations go to the allocator as before
+         p.pack.uninstall();
+     }
++    if (w.dense_fp8) {
++        // TF_INKLING2_Q8_PREPACK's second layouts: the extra resident bytes its kill line checks
++        var extra: u64 = 0;
++        for (w.layers) |l| inline for (q8_order) |name| {
++            if (@field(l.attn, name) == .q8) {
++                const q = @field(l.attn, name).q8;
++                if (q.prepacked != 0) extra += @as(u64, q.n) * q.k;
++            }
++        };
++        if (extra != 0) std.log.info("inkling2: TF_INKLING2_Q8_PREPACK: {d:.2} GiB of prepacked codes resident (the merged decode set's five a layer, a second layout)", .{@as(f64, @floatFromInt(extra)) / (1 << 30)});
++    }
+     try stream.synchronize();
+     return w;
+ }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 98e9ebbe0..df43437d3 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -269,6 +269,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_L2_STAGE_O_AT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: TF_INKLING2_L2_STAGE's o codes and scale issue after attention, just before the o projection reads them, instead of beside prep and attention; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_SHARED_STREAMS", .scope = .inkling2, .kind = .u32, .max = 16, .forms = "a whole stream count from 0 to 16 (the streams one shared decode forward admits, sizing its rollback history, both full-vocabulary sampling buffers and its logits rows to that many eight-row windows; unset or 0 is 16, today's buffers)" },
+     .{ .name = "TF_INKLING2_CONV_HIST_SKIP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a shared verify where every stream advances one row passes no conv history, skipping those rows' conv-input stores; such a round's windows' only legal keep count is one, which returns before the rewind reads the history; any window that can be shortened keeps normal history; the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_Q8_PREPACK", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_80 with Q8_TC: the merged decode set reads a load-time byte-permuted copy of each projection's 8-bit codes so the Tensor Core lanes hold their operands directly, the same bits; costs each covered weight's codes bytes again; unset or blank is 0)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_GRAPHS", .scope = .minimax_m3, .kind = .flag, .forms = "0 or 1 (1 records one-stream decode verify windows as CUDA graphs; default 0)" },
+     .{ .name = "TF_NEMOTRON_RANK", .scope = .nemotron, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index 57bfe1ba6..68db4223a 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -145,6 +145,7 @@ const valid = [_]Case{
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_EXL3_PAGE_GRAN", .raw = "2", .n = 2 },
+     .{ .name = "TF_INKLING2_CONV_HIST_SKIP", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_Q8_PREPACK", .raw = "1", .n = 1 },
+     .{ .name = "TF_NEMOTRON_RANK", .raw = "0", .n = 0 },
+     .{ .name = "TF_NEMOTRON_WORLD", .raw = "4294967295", .n = 4294967295 },
+     .{ .name = "TF_NEMOTRON_WIDE_ROUNDS", .raw = "0", .n = 0 },

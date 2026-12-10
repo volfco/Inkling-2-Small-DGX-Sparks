@@ -1,0 +1,215 @@
+From 71543c39982095d5a1a3a34c174605d90ee7224d Mon Sep 17 00:00:00 2001
+From: worker <worker@localhost>
+Date: Sun, 6 Dec 2026 18:18:14 -0800
+Subject: [PATCH] 0128 inkling2: TF_INKLING2_EXL3_PAGE_GRAN packs the load's
+ weight buffers in one hugepage VMM mapping
+
+At production scale (LAYERS=40, ~60 GB of expert weights) the weights' footprint costs +1.6-4.7% of expert time
+(runs/exl3-insitu-20261205/FINDINGS.md Addendum 2: TLB reach or DRAM page locality). Today every weight buffer is
+its own cuMemAlloc. TF_INKLING2_EXL3_PAGE_GRAN=1 or 2 packs every buffer the checkpoint load makes back to back in
+one CUDA virtual-memory mapping (house cuda.pack.Pack over cuda.arena.Vmm, the deepseek_v41 dev_arena pattern) at
+cuMemCreate granularity: 1 the driver's minimum (2 MiB), 2 its recommended (512 MiB hugepages where reported).
+
+Pure physical placement: the same bytes in the same buffers, every expert's logical id kept by the trellis pointer
+tables, so routing, tie-breaking and the combine order are untouched (bit-exact). Guard: the mapping falls back
+2 -> 1 -> the allocator as before, logging the chosen level once at load; the load never fails on its strategy.
+At close every segment releases through its own backend (the deepseek_v41 dev_arena dispatch): a mid-load fallback
+leaves cuMemAlloc segments beside VMM ones, and each must unmap through the API that made it.
+Default 0 = today's allocation bit-for-bit. Ceiling ~1.0-1.8% whole-round (todo.md Tier 2, granularity +
+contiguity only; frequency-sorted placement was demoted per 0105's near-flat expert histogram).
+
+Bit-expectation: bit-exact.
+---
+ zig/src/cuda/arena.zig                     | 15 ++++-
+ zig/src/cuda/exl3.zig                      |  2 +-
+ zig/src/families/inkling2/pack_weights.zig | 72 ++++++++++++++++++++++
+ zig/src/platform/environment.zig           |  1 +
+ zig/src/platform/environment_test.zig      |  1 +
+ 5 files changed, 88 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/cuda/arena.zig b/zig/src/cuda/arena.zig
+index a3f62732c..ce4d042ff 100644
+--- a/zig/src/cuda/arena.zig
++++ b/zig/src/cuda/arena.zig
+@@ -234,8 +234,19 @@ pub const Vmm = struct {
+         std.debug.assert(@sizeOf(Prop) == 32 and @offsetOf(Prop, "compression") == 24 and @sizeOf(AccessDesc) == 12);
+     }
+ 
+-    /// `va_bytes` of virtual addresses reserved (cheap: no memory behind them until a chunk maps).
++    /// `va_bytes` of virtual addresses reserved (cheap: no memory behind them until a chunk maps), chunks at the
++    /// driver's RECOMMENDED granularity.
+     pub fn open(d: *const Driver, device: abi.Device, va_bytes: usize) Error!Vmm {
++        return openAt(d, device, va_bytes, 1); // RECOMMENDED
++    }
++
++    /// As open at CU_MEM_ALLOC_GRANULARITY_MINIMUM (`minimum`: 2 MiB on GB10) instead of RECOMMENDED (512 MiB
++    /// hugepages where the driver reports them): TF_INKLING2_EXL3_PAGE_GRAN's two levels.
++    pub fn openGran(d: *const Driver, device: abi.Device, va_bytes: usize, minimum: bool) Error!Vmm {
++        return openAt(d, device, va_bytes, if (minimum) 0 else 1);
++    }
++
++    fn openAt(d: *const Driver, device: abi.Device, va_bytes: usize, which: c_int) Error!Vmm {
+         var vmm_ok: c_int = 0;
+         if (d.api.cuDeviceGetAttribute(&vmm_ok, .virtual_memory_management_supported, device) != abi.success or vmm_ok == 0) return error.Unsupported; // VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED
+         var lib = std.DynLib.open("libcuda.so.1") catch return error.DriverUnavailable;
+@@ -247,7 +258,7 @@ pub const Vmm = struct {
+         var rdma: c_int = 0; // GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED: keep the memory registrable as cuMemAlloc's is
+         if (d.api.cuDeviceGetAttribute(&rdma, .gpu_direct_rdma_with_cuda_vmm_supported, device) == abi.success and rdma != 0) prop.rdma = 1;
+         var g: usize = 0;
+-        if (api.granularity(&g, &prop, 1) != abi.success or g == 0) return error.Unsupported; // RECOMMENDED
++        if (api.granularity(&g, &prop, which) != abi.success or g == 0) return error.Unsupported; // MINIMUM 0, RECOMMENDED 1
+         g = @max(g, 2 << 20);
+         const len = std.mem.alignForward(usize, va_bytes, g);
+         var va: u64 = 0;
+diff --git a/zig/src/cuda/exl3.zig b/zig/src/cuda/exl3.zig
+index 3def1bf9d..3e5d1869c 100644
+--- a/zig/src/cuda/exl3.zig
++++ b/zig/src/cuda/exl3.zig
+@@ -369,7 +369,7 @@ pub const Dense = struct {
+     /// A scratch buffer's address, grown when a layer needs more than it holds.
+     fn scratch(de: *Dense, slot: *?memory.DeviceBuffer, bytes: usize) !u64 {
+         if (slot.* != null and slot.*.?.len >= bytes) return slot.*.?.ptr;
+-        const replacement = try memory.DeviceBuffer.alloc(de.d, bytes);
++        const replacement = try memory.DeviceBuffer.allocVia(de.d, bytes, null); // scratch outlives the weights' pack (pack_weights.Packed dies with Weights), so never sub-allocate it
+         if (slot.* != null) slot.*.?.free();
+         slot.* = replacement;
+         return slot.*.?.ptr;
+diff --git a/zig/src/families/inkling2/pack_weights.zig b/zig/src/families/inkling2/pack_weights.zig
+index 185843cc8..f744b3327 100644
+--- a/zig/src/families/inkling2/pack_weights.zig
++++ b/zig/src/families/inkling2/pack_weights.zig
+@@ -86,6 +86,64 @@ pub const Layer = struct {
+     experts: LayerExperts,
+ };
+ 
++/// TF_INKLING2_EXL3_PAGE_GRAN (1 or 2): the load's weight buffers packed back to back in one VMM mapping
++/// (cuda.pack.Pack over cuda.arena.Vmm, deepseek_v41's dev_arena pattern) at cuMemCreate granularity — 1 the
++/// driver's minimum (2 MiB), 2 its recommended (512 MiB hugepages where reported) — not one cuMemAlloc each
++/// (pure physical placement, the same bits; the trellis pointer tables keep every expert's logical id). Held past
++/// the load: every DeviceBuffer's captured owner frees through it, so Weights.deinit closes it after its buffers.
++const Packed = struct {
++    vmm: cuda.arena.Vmm,
++    plain: cuda.arena.Plain,
++    pack: cuda.pack.Pack,
++    level: u32, // the level that opened (1 or 2)
++
++    /// Opens at `level`, falling back 2 to 1 to null: the load must never fail on its mapping strategy. A refusal
++    /// logs and the next level (or today's allocator) answers.
++    fn open(gpa: std.mem.Allocator, d: *const cuda.Driver, level: u32) ?*Packed {
++        var dev: cuda.abi.Device = 0;
++        d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice") catch return null;
++        var total: usize = 0;
++        d.check(d.api.cuDeviceTotalMem_v2(&total, dev), "cuDeviceTotalMem") catch return null;
++        var at = level;
++        while (at > 0) : (at -= 1) {
++            if (one(gpa, d, dev, 2 * total, at)) |p| return p;
++            if (at > 1) std.log.warn("inkling2: TF_INKLING2_EXL3_PAGE_GRAN={d}: no CUDA virtual memory at the recommended granularity; trying 2 MiB", .{level});
++        }
++        std.log.warn("inkling2: TF_INKLING2_EXL3_PAGE_GRAN={d}: no CUDA virtual memory; the weights allocate as before", .{level});
++        return null;
++    }
++
++    fn one(gpa: std.mem.Allocator, d: *const cuda.Driver, dev: cuda.abi.Device, va: usize, level: u32) ?*Packed {
++        const p = gpa.create(Packed) catch return null;
++        const v = cuda.arena.Vmm.openGran(d, dev, va, level == 1) catch {
++            gpa.destroy(p);
++            return null;
++        };
++        p.plain = .{ .d = d };
++        p.vmm = v;
++        p.level = level;
++        p.pack = cuda.pack.Pack.init(gpa, p.vmm.backend());
++        p.pack.fallback = p.plain.backend(); // a VMM chunk that fails mid-load packs on cuMemAlloc segments
++        p.pack.install();
++        p.pack.begin();
++        return p;
++    }
++
++    /// Every buffer is free: unmap the segments, forget them and the reservation.
++    fn close(p: *Packed, gpa: std.mem.Allocator) void {
++        p.pack.end();
++        p.pack.uninstall();
++        // each segment through its own backend: a mid-load fallback leaves plain chunks beside VMM ones (dev_arena's dispatch)
++        for (p.pack.segments.items) |s| {
++            const be = if (s[0] >= p.vmm.va and s[0] < p.vmm.va + p.vmm.va_len) p.vmm.backend() else p.plain.backend();
++            be.release(be.ctx, s[0], @intCast(s[1]));
++        }
++        p.pack.deinit();
++        p.vmm.close();
++        gpa.destroy(p);
++    }
++};
++
+ pub const Weights = struct {
+     gpa: std.mem.Allocator,
+     d: *const cuda.Driver,
+@@ -104,6 +162,7 @@ pub const Weights = struct {
+     layers: []Layer = &.{},
+     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
+     bytes: u64 = 0,
++    prepacked: ?*Packed = null, // TF_INKLING2_EXL3_PAGE_GRAN: the mapping the load's buffers pack in (closed after them)
+ 
+     /// The block units a rank's expert columns and head rows are cut in: EXL3 experts take 128-column blocks (core's
+     /// grouped tiles), ModelOpt 32; a BF16 head 16 rows (201,024 is no multiple of 128), an EXL3 head 128.
+@@ -114,6 +173,7 @@ pub const Weights = struct {
+     pub fn deinit(w: *Weights) void {
+         for (w.buffers.items) |*b| b.free();
+         w.buffers.deinit(w.gpa);
++        if (w.prepacked) |p| p.close(w.gpa);
+         w.gpa.free(w.layers);
+         w.* = undefined;
+     }
+@@ -446,6 +506,14 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
+     errdefer w.deinit();
+     var L: Loader = .{ .gpa = gpa, .w = &w, .ck = &ck, .sink = .{ .ctx = &w, .put = Weights.put, .dense = dense, .stream = stream } };
+     w.layers = try gpa.alloc(Layer, c.layers);
++    // TF_INKLING2_EXL3_PAGE_GRAN: every buffer this load makes packs back to back in one hugepage VMM mapping
++    // (placement only, bit-exact); the mapping falls back 2 to 1 to the allocator as before.
++    const page_gran = try @import("sys").environment.read(u32, "TF_INKLING2_EXL3_PAGE_GRAN", 0);
++    if (page_gran > 2) return error.Inkling2Exl3PageGran;
++    if (page_gran > 0) {
++        w.prepacked = Packed.open(gpa, d, page_gran);
++        if (w.prepacked) |p| std.log.info("inkling2: TF_INKLING2_EXL3_PAGE_GRAN={d}: rank {d}'s weight buffers pack back to back in one VMM mapping at {d} MiB cuMemCreate granularity (level {d})", .{ page_gran, rank, p.pack.be.granularity >> 20, p.level });
++    }
+     for (w.layers, 0..) |*l, i| {
+         l.* = try L.layer(@intCast(i));
+         if (w.dense_fp8) try w.layerToQ8(f8.k.?, stream, l);
+@@ -463,6 +531,10 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dense: *c
+     } else {
+         w.head = .{ .exl3 = try exl3.linear(gpa, &ck, L.sink, prefix ++ "unembed", padded, c.hidden, if (w.share.whole()) .whole else .{ .cols = v }) };
+     }
++    if (w.prepacked) |p| {
++        p.pack.end(); // every weight buffer is placed; later allocations go to the allocator as before
++        p.pack.uninstall();
++    }
+     try stream.synchronize();
+     return w;
+ }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 58fad05e1..a24df25f0 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -238,6 +238,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_SHARED_UNLATCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark shared rounds: a stream granted drafts whose next hold prices to none is recorded as granted none, so plain_guard's probe re-prices it after TF_INKLING2_PLAIN_WAIT rounds instead of the stale grant keeping it plain; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_SHARED_PROBE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark shared rounds: a stream whose last grant was no drafts holds its probe depth when plain_guard's probe fires, instead of the allocation priced by the chances that lost that grant; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_SHARED_DEPTH_CAP", .scope = .inkling2, .kind = .u32, .forms = "a whole draft count (DSpark shared rounds: a head stream holds at most this many drafts a round however its chances price; a lone stream keeps its full chain; unset or 0 is off)" },
++    .{ .name = "TF_INKLING2_EXL3_PAGE_GRAN", .scope = .inkling2, .kind = .u32, .forms = "0 to 2 (the load's weight buffers packed back to back in one VMM mapping instead of one cuMemAlloc each: 1 cuMemCreate at the driver's minimum granularity (2 MiB), 2 at its recommended (512 MiB hugepages where reported), falling back 2 to 1 to 0 when the driver refuses; pure placement, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_COPY_DRAFTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: verified context copies of the stream's history, priced against its plain rounds; a copy ahead takes the round and DSpark holds no drafts for it; greedy output keeps its bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_DOWN_FUSE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a tiled prompt experts call's down sums each row's 8 slots in its epilogue, completion counters a row and 256-column block, tf_exl3_slots_combine's order; the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PROMPT_NB", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the 64-member tiled prompt experts kernels with the item's 16-member block count fixed at compile time; the same bits; unset or blank is 1)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index ff0d7e960..92569157a 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -143,6 +143,7 @@ const valid = [_]Case{
+     .{ .name = "TF_MINIMAX_WORLD", .raw = "2", .n = 2 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "0", .n = 0 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_EXL3_PAGE_GRAN", .raw = "2", .n = 2 },
+     .{ .name = "TF_NEMOTRON_RANK", .raw = "0", .n = 0 },
+     .{ .name = "TF_NEMOTRON_WORLD", .raw = "4294967295", .n = 4294967295 },
+     .{ .name = "TF_NEMOTRON_WIDE_ROUNDS", .raw = "0", .n = 0 },
+
+-- 
+2.56.1
+

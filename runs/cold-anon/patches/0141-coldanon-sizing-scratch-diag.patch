@@ -1,0 +1,178 @@
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index 528964731..24e0eaaf1 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -158,6 +158,7 @@ const open_family = @import("cuda_open.zig");
+ const record = @import("cuda_record.zig");
+ /// The engine for `o.dir`, or null with `problem` set when `refusal` names a flag or no CUDA family reads it.
+ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?api.Opened {
++    family_memory.anonLine("native open");
+     const report = platform.optional_libraries.atBoundary();
+     defer report.deinit();
+     if (try refusals.startup(a, o, problem)) return null;
+@@ -267,7 +268,9 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+     defer cuda_witness.release(witness);
+     const before = try pool(a, io, &g.ctx, problem) orelse return null;
+     // a family split over hosts holds only its rank's share (GLM-5.3-Flash's TP)
++    family_memory.anonLine("before weight sizing");
+     const weights = try family_memory.weights(F, a, io, o, problem) orelse return null;
++    family_memory.anonLine("after weight sizing");
+     const held0 = cuda.usage(false).device;
+     // a family over hosts reads every rank's room after its load, by this budget, and admits by the smallest
+     const Probe = struct {
+@@ -292,6 +295,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+         problem.* = try std.fmt.allocPrint(a, "the checkpoint's {d:.1} GiB of weights do not fit the {d:.1} GiB the CUDA memory budget grants ({d:.1} GiB free less a {d:.1} GiB reserve{s}); free device memory or adjust TENSORFOLD_MEMORY_RESERVE_GIB / TENSORFOLD_CUDA_MEMORY_LIMIT_GB", .{ toGib(weights), toGib(before.room(held0)), toGib(before.free), toGib(before.reserve), if (before.limit != null) ", under TENSORFOLD_CUDA_MEMORY_LIMIT_GB" else "" });
+         return null;
+     }
++    family_memory.anonLine("before family open");
+     const loaded = F.open(gpa, io, &g.ctx, o.dir, kernels, opts) catch |e| {
+         cuda.tp_watch.fail(@errorName(e)); // a family over hosts: its other ranks stop with this error
+         if (@import("sys").optional_libraries.explain(e) orelse (if (@hasDecl(F, "explains_open")) F.explain(null, e) else null) orelse cuda.tp_watch.explain(e)) |text| {
+@@ -342,6 +346,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
+         return null;
+     }
+     const taps = record.taps(loaded); // --record is refused before the host is made, so a refusal holds nothing
++    family_memory.anonLine("after family open");
+     if (o.record) |dir| if (try record.refusal(a, io, o.model_type, dir, taps)) |why| {
+         problem.* = why;
+         return null;
+diff --git a/zig/src/native/cuda_family_memory.zig b/zig/src/native/cuda_family_memory.zig
+index d6e0ecf1a..6499a54e2 100644
+--- a/zig/src/native/cuda_family_memory.zig
++++ b/zig/src/native/cuda_family_memory.zig
+@@ -56,23 +56,30 @@ pub fn poolForCached(comptime windows: bool, comptime Host: type, a: Allocator,
+ 
+ /// `F`'s weight bytes on this rank: tensors or files, a split's share, a tower beside; null if tensors are unreadable.
+ pub fn weights(comptime F: type, a: Allocator, io: std.Io, o: api.Open, problem: *[]const u8) !?u64 {
++    // The counts parse the index and, for a tower, every shard header into JSON trees (~0.75 GiB on Inkling 2 Small's
++    // rank 0). `a` is the process arena, which never returns pages: count in scratch unmapped here, problems in `a`.
++    var scratch_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
++    defer scratch_arena.deinit();
++    // TF_INKLING2_COLDANON_PROCESS_ARENA=1 (investigation only): count in `a` as before, for a same-image control
++    const old_way = if (std.c.getenv("TF_INKLING2_COLDANON_PROCESS_ARENA")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++    const s = if (old_way) a else scratch_arena.allocator();
+     // a family that counts some formats by tensor (`textWeightBytes`, null for the rest) before the files
+-    const counted: ?u64 = if (@hasDecl(F, "textWeightBytes")) F.textWeightBytes(a, io, o.dir) catch |err| {
++    const counted: ?u64 = if (@hasDecl(F, "textWeightBytes")) F.textWeightBytes(s, io, o.dir) catch |err| {
+         problem.* = try std.fmt.allocPrint(a, "cannot read checkpoint tensor sizes ({s})", .{@errorName(err)});
+         return null;
+     } else null;
+-    const whole = if (counted) |t| t else if (@hasDecl(F, "tensorWeightBytes")) F.tensorWeightBytes(a, io, o.dir, o.vision != null) catch |err| {
++    const whole = if (counted) |t| t else if (@hasDecl(F, "tensorWeightBytes")) F.tensorWeightBytes(s, io, o.dir, o.vision != null) catch |err| {
+         problem.* = try std.fmt.allocPrint(a, "cannot read checkpoint tensor sizes ({s})", .{@errorName(err)});
+         return null;
+-    } else budget.weightBytes(a, io, o.dir) catch |err| {
++    } else budget.weightBytes(s, io, o.dir) catch |err| {
+         problem.* = try std.fmt.allocPrint(a, "cannot estimate checkpoint weight files ({s}); refusing CUDA admission", .{@errorName(err)});
+         return null;
+     };
+-    const text = if (@hasDecl(F, "placementWeightBytes")) try F.placementWeightBytes(a, io, o.dir, o.tp, o.rank, o.drafts) else if (@hasDecl(F, "weightShare")) share(F, a, io, o.dir, whole, o.drafts, o.rank, o.tp) catch |err| {
++    const text = if (@hasDecl(F, "placementWeightBytes")) try F.placementWeightBytes(s, io, o.dir, o.tp, o.rank, o.drafts) else if (@hasDecl(F, "weightShare")) share(F, s, io, o.dir, whole, o.drafts, o.rank, o.tp) catch |err| {
+         problem.* = (if (@hasDecl(F, "explains_open")) F.explain(null, err) else null) orelse try std.fmt.allocPrint(a, "cannot size this rank's weights ({s})", .{@errorName(err)});
+         return null;
+     } else whole;
+-    return text + try @import("cuda_vision_offer.zig").weightBytes(F, a, io, o);
++    return text + try @import("cuda_vision_offer.zig").weightBytes(F, s, io, o);
+ }
+ 
+ /// `F.weightShare`, plain bytes or an error union (a family whose split settings can be refused).
+@@ -158,3 +165,20 @@ test "weight-files admission: an unreadable named shard refuses before family lo
+     try std.testing.expectEqual(@as(?u64, null), got);
+     try std.testing.expect(std.mem.indexOf(u8, problem, "refusing CUDA admission") != null);
+ }
++
++/// Investigation only (cold-anon): this process's RssAnon and VmSwap at a startup phase, one log line.
++pub fn anonLine(tag: []const u8) void {
++    var buf: [8192]u8 = undefined;
++    const fd = std.c.open("/proc/self/status", .{ .ACCMODE = .RDONLY });
++    if (fd < 0) return;
++    defer _ = std.c.close(fd);
++    const n = std.c.read(fd, &buf, buf.len);
++    if (n <= 0) return;
++    const text = buf[0..@intCast(n)];
++    var kib: [2]u64 = .{ 0, 0 };
++    for ([_][]const u8{ "RssAnon:", "VmSwap:" }, 0..) |key, i| if (std.mem.indexOf(u8, text, key)) |at| {
++        var it = std.mem.tokenizeAny(u8, text[at + key.len ..], " \t\n");
++        kib[i] = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
++    };
++    std.log.info("coldanon {s}: RssAnon {d} MiB, VmSwap {d} MiB", .{ tag, kib[0] / 1024, kib[1] / 1024 });
++}
+diff --git a/zig/src/server/main.zig b/zig/src/server/main.zig
+index c65d86ec0..9d0f2730f 100644
+--- a/zig/src/server/main.zig
++++ b/zig/src/server/main.zig
+@@ -160,27 +160,33 @@ pub fn main(init: std.process.Init) !u8 {
+         if (warning) |message| log.line("warning: {s}", .{message});
+     };
+     var problem: []const u8 = "";
++    coldanonLine("main: before model resolve");
+     const dir = try hub.resolve(a, io, init.environ_map, args.model, &problem) orelse return fail(problem);
+     const backend = if (std.mem.eql(u8, args.backend, "auto")) @import("benchmark_server.zig").buildBackend() else args.backend;
++    coldanonLine("main: before drafter select");
+     const draft = try drafter.select(a, io, init.environ_map, dir, args.drafter, args.no_drafts, backend, &problem) orelse return fail(problem);
+     args.drafter = draft.dir;
+     args.drafter_name = draft.name;
+     if (draft.automatic) log.line("drafter {s}, found in the local cache (--drafter none serves without it)", .{draft.name.?});
++    coldanonLine("main: before model type");
+     const model_type = modelType(a, io, dir, &problem) catch |e| {
+         if (e == error.OutOfMemory) return e;
+         return fail(problem);
+     };
+     if (args.silence.refusal(model_type) orelse args.redraw.refusal(model_type)) |why| return fail(why);
+     // a current device profile's certain facts refuse a model this machine cannot run at all; otherwise nothing changes
++    coldanonLine("main: before serve refusal");
+     if (device_cli.serveRefusal(a, io, init.environ_map, model_type)) |why| return fail(why);
+     // the model folder held while this process reads it, so a rollback refuses it: exclusive with --slide, else shared
+     var unheld: []const u8 = "";
++    coldanonLine("main: before originals");
+     const held = api.originals.serving(a, dir, args.slide, &unheld) catch |e| switch (e) {
+         error.OutOfMemory => |x| return x,
+         else => return fail(unheld),
+     };
+     defer if (held) |h| h.release();
+     if (held == null) log.line("{s}", .{unheld});
++    coldanonLine("main: before engine");
+     if (args.rank > 0) { // a rank above 0 serves no HTTP and loads no text: it runs rank 0's steps
+         if (!try engines.follow(a, gpa, io, dir, model_type, args, &problem)) return fail(problem);
+         return 0;
+@@ -205,6 +211,7 @@ pub fn main(init: std.process.Init) !u8 {
+         return e;
+     } orelse return fail(problem);
+     defer up.text.deinit();
++    coldanonLine("main: engine and text up");
+     _ = receipt.span(.server_setup);
+     log.line("chat template: {s}", .{up.text.renderer()});
+     var record: ?*@import("engine_api").recall_store.Store = null;
+@@ -314,3 +321,20 @@ fn samplingFlags(args: cli.Args) @import("family_sampling.zig").Flags {
+ }
+ 
+ const Closer = @import("idle_unload_closer.zig").Closer;
++
++/// Investigation only (cold-anon): RssAnon and VmSwap at a startup phase.
++fn coldanonLine(tag: []const u8) void {
++    var buf: [8192]u8 = undefined;
++    const fd = std.c.open("/proc/self/status", .{ .ACCMODE = .RDONLY });
++    if (fd < 0) return;
++    defer _ = std.c.close(fd);
++    const n = std.c.read(fd, &buf, buf.len);
++    if (n <= 0) return;
++    const text = buf[0..@intCast(n)];
++    var kib: [2]u64 = .{ 0, 0 };
++    for ([_][]const u8{ "RssAnon:", "VmSwap:" }, 0..) |key, i| if (std.mem.indexOf(u8, text, key)) |at| {
++        var it = std.mem.tokenizeAny(u8, text[at + key.len ..], " \t\n");
++        kib[i] = std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0;
++    };
++    std.log.info("coldanon {s}: RssAnon {d} MiB, VmSwap {d} MiB", .{ tag, kib[0] / 1024, kib[1] / 1024 });
++}
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 5c54e45..eb6f2a6 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -231,6 +231,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_PROMPT4_PREEXP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: pre-expand each 16K global int4 KV chunk once into idle expert scratch before tf_ink2_attn_prompt4_fp8_preexp; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_TAIL_CORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 3 (bit 1: grouped prompt calls above 16 rows run gate/up on core's 128-column tf_exl3_grouped_1, bit 2: down; the same z; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_COLDANON_PROCESS_ARENA", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (investigation only: 1 counts the checkpoint's weight bytes in the process arena as before, so the index and header JSON trees stay mapped; unset or blank: counted in scratch unmapped after the count)" },
+     .{ .name = "TF_INKLING2_LOAD_PREFETCH", .scope = .inkling2, .kind = .u32, .min = 0, .max = 16, .forms = "0 to 16 reader threads that read each layer's and the tail's shards into page cache one layer ahead of Inkling 2's loader when TF_LOAD_PREFETCH is unset (the same bytes, no weight changes); unset or blank is 0" },
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PLAIN_WAIT", .scope = .inkling2, .kind = .u32, .forms = "a whole round count (DSpark plain_guard: plain rounds after a grant of no drafts before the first probe; each failed probe still doubles the wait up to 128; unset or 0 is the depth rule's 8)" },

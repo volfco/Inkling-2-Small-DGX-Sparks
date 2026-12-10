@@ -1,0 +1,236 @@
+From 535fb674405b747fe1c0e5c673cc98a5aa01a85f Mon Sep 17 00:00:00 2001
+From: work <work@local>
+Date: Fri, 4 Dec 2026 12:23:11 -0800
+Subject: [PATCH] 0101 inkling2: TF_INKLING2_Q8_CAP_MASK_SKIP skips
+ fully-masked head tiles
+
+---
+ zig/kernels/cuda/inkling2/ops.cu      | 48 +++++++++++++++++++++++++++++++++++
+ zig/src/families/inkling2/engine.zig  | 31 ++++++++++++++++++++--
+ zig/src/families/inkling2/forward.zig | 10 +++++++-
+ zig/src/families/inkling2/ops.zig     | 19 ++++++++++++++
+ zig/src/platform/environment.zig      |  1 +
+ zig/src/platform/environment_test.zig |  2 ++
+ 6 files changed, 108 insertions(+), 3 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index cae74630d..2e0a0734e 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -1690,6 +1690,54 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap_m2(const
+     q8TcCore<false, true, false, 2>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh, cap);
+ }
+ 
++// TF_INKLING2_Q8_CAP_MASK_SKIP: structured-decode head with the grammar mask. `mask_bits` points at this rank's
++// first word for the row block: row r's words start at mask_bits + r * mask_words, bit t of the word stream is
++// token t of the rank's span (the caller offsets the rank's padded-vocab span, a multiple of 32 tokens), 1 = token
++// allowed (tf_grammar_mask and lanes.zig putBits). A 16-column tile is one or two words; a CTA writes nothing when
++// every row's 16 bits are 0: the mask pass writes -inf to every masked position before the draw, so the tile's stale
++// bytes are never read (bit-exact vs computing it). Entering pdl stays first so a dependent launch is not held back.
++__device__ __forceinline__ bool q8TcCapMaskTileDead(const unsigned* __restrict__ mask_bits, int rows, int c0, int mask_words) {
++    const int w = c0 >> 5, s = c0 & 31;
++    for (int r = 0; r < rows; ++r) {
++        const size_t base = static_cast<size_t>(r) * mask_words + w;
++        const unsigned first = mask_bits[base];
++        unsigned bits;
++        if (s <= 16) {
++            bits = (first >> s) & 0xffffu;
++        } else {
++            bits = (first >> s) | (mask_bits[base + 1] << (32 - s));
++        }
++        if (bits != 0u) return false;
++    }
++    return true;
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap_masked(const uint16_t* __restrict__ x,
++                                                                               const int8_t* __restrict__ W,
++                                                                               const float* __restrict__ scale,
++                                                                               void* __restrict__ out,
++                                                                               int rows, int J, int C, float cap,
++                                                                               const unsigned* __restrict__ mask_bits,
++                                                                               int mask_words) {
++    __shared__ __align__(16) Q8TcSmem<1> sh;
++    tf_pdl::enter();
++    if (q8TcCapMaskTileDead(mask_bits, rows, static_cast<int>(blockIdx.x) * 16, mask_words)) return;
++    q8TcCore<false, true, false, 1>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh, cap);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_f32_cap_masked_m2(const uint16_t* __restrict__ x,
++                                                                                 const int8_t* __restrict__ W,
++                                                                                 const float* __restrict__ scale,
++                                                                                 void* __restrict__ out,
++                                                                                 int rows, int J, int C, float cap,
++                                                                                 const unsigned* __restrict__ mask_bits,
++                                                                                 int mask_words) {
++    __shared__ __align__(16) Q8TcSmem<2> sh;
++    tf_pdl::enter();
++    if (q8TcCapMaskTileDead(mask_bits, rows, static_cast<int>(blockIdx.x) * 16, mask_words)) return;
++    q8TcCore<false, true, false, 2>(x, W, scale, out, rows, J, C, static_cast<int>(blockIdx.x) * 16, sh, cap);
++}
++
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_q8_tc_top1_cap(
+     const uint16_t* __restrict__ x, const int8_t* __restrict__ W, const float* __restrict__ scale,
+     float* __restrict__ part_vals, uint32_t* __restrict__ part_ids, int rows, int J, int C, int real, uint32_t base,
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 3965828bf..efebb1427 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -44,7 +44,7 @@ const Seq = struct { sampling: ?sampler.Sampling = null };
+ pub const Options = struct { capacity: usize, vision: ?pictures.Limits = null, sms: usize = 0, kv8: bool = false, kv4: bool = false };
+ 
+ /// A graph's key: a decode call's rows, streams, attention tiles, partial stride and head output mode.
+-const Key = struct { n: u32, ni: u32, nt: u32, stride: u32, greedy: bool = false };
++const Key = struct { n: u32, ni: u32, nt: u32, stride: u32, greedy: bool = false, masked: bool = false };
+ 
+ /// A slot's last verified window, while its rows may still be cut (keepRows): its first row in that forward, the
+ /// slot's length before it, its rows, and the forward's generation (any later forward ends the chance).
+@@ -508,9 +508,36 @@ pub const Engine = struct {
+             break :blk true;
+         };
+         const fused_top1 = !structured and all_greedy and e.m.ops.q8_tc and e.m.ops.q8_top1 and rows <= ops.q8_tc_rows_max and e.w.head == .q8;
++        // TF_INKLING2_Q8_CAP_MASK_SKIP: every row's mask words share one pinned buffer at a uniform stride (lanes.zig
++        // putBits), so row 0's pointer plus a stride covers the whole batch; the skip is whole-CTA and only then, so the
++        // grammar mask pass (which rewrites every masked position before the draw) still covers every skipped tile.
++        // Any part without a mask (or a non-uniform stride, or a span not 32-token aligned) falls back to the plain head.
++        var head_mask: u64 = 0;
++        var head_mask_words: usize = 0;
++        masked: {
++            if (!e.m.ops.q8_cap_mask_skip or !structured) break :masked;
++            const lo = e.w.share.vocab.lo;
++            if (lo % 32 != 0) break :masked;
++            var base: u64 = 0;
++            var words: usize = 0;
++            var row: usize = 0;
++            for (parts, 0..) |p, i| {
++                if (p.bits == 0) break :masked;
++                if (i == 0) {
++                    base = p.bits;
++                    words = p.mask_words;
++                } else if (words == 0 or p.bits != base + @as(u64, @intCast(row * words * 4)) or p.mask_words != words) break :masked;
++                row += p.ids.len;
++            }
++            if (row == 0 or words == 0) break :masked;
++            head_mask = base + @as(u64, @intCast(lo >> 5)) * 4;
++            head_mask_words = words;
++        }
+         var f = e.forward(&e.bd, e.shape_d);
+         f.decode = true;
+         f.greedy_head = fused_top1;
++        f.head_mask = head_mask;
++        f.head_mask_words = head_mask_words;
+         f.hist = e.hist;
+         if (e.taps_on) f.taps = .{ .buf = e.taps_d.?.ptr, .prenorm48 = e.tap_form.prenorm48, .shift = e.tap_form.shift };
+         const plan = try f.stage(st, items[0..parts.len]);
+@@ -526,7 +553,7 @@ pub const Engine = struct {
+             }
+         };
+         var body: Body = .{ .f = f, .st = st, .p = plan };
+-        const key: Key = .{ .n = @intCast(plan.n), .ni = @intCast(plan.ni), .nt = @intCast(plan.nt), .stride = plan.stride, .greedy = fused_top1 };
++        const key: Key = .{ .n = @intCast(plan.n), .ni = @intCast(plan.ni), .nt = @intCast(plan.nt), .stride = plan.stride, .greedy = fused_top1, .masked = head_mask != 0 };
+         const print = cuda.graph_cache.fingerprintOf(&.{ st.kc[0], e.bd.ids.ptr, e.bd.parts.o });
+         _ = try e.graphs.run(key, e.stream, print, .{ .ctx = &body, .run = Body.run });
+         e.gen += 1;
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 268c8f14e..0080150c4 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -905,6 +905,10 @@ pub const Forward = struct {
+     last_logits: bool = false, // the head on the call's last row only (a prompt chunk draws from it alone)
+     skip_logits: bool = false, // no head at all: a prompt call before the prompt's last (nothing draws from it)
+     greedy_head: bool = false, // all-greedy decode batch: fuse post-softcap tile top-1 into Q8 TC lm_head epilogue
++    /// Structured decode: pinned per-row grammar mask words for the rank's vocab span (token lo + t at word t / 32,
++    /// row r at head_mask + r * head_mask_words * 4), 0 = no mask (TF_INKLING2_Q8_CAP_MASK_SKIP). Set by the verifier.
++    head_mask: u64 = 0,
++    head_mask_words: usize = 0,
+     /// A decode call (verify windows): every projection, expert and exchange on the decode kernels at any row count,
+     /// so a window's row has the bits a lone decode row of the same token would.
+     decode: bool = false,
+@@ -1463,7 +1467,11 @@ pub const Forward = struct {
+             const real = @min(nv, @as(usize, c.real_vocab) -| f.w.share.vocab.lo);
+             try ops.q8dotTop1Cap(k, s, b.normed + hr * h * 2, f.w.head.q8, b.logits.ptr, n_head, real, f.w.share.vocab.lo, c.logit_softcap);
+         } else if (k.q8_tc and n_head <= ops.q8_tc_rows_max and f.w.head == .q8) {
+-            try ops.q8dotCap(k, s, b.normed + hr * h * 2, f.w.head.q8, b.logits.ptr, n_head, c.logit_softcap);
++            if (f.head_mask != 0 and hr == 0) {
++                try ops.q8dotCapMasked(k, s, b.normed + hr * h * 2, f.w.head.q8, b.logits.ptr, n_head, c.logit_softcap, f.head_mask, f.head_mask_words);
++            } else {
++                try ops.q8dotCap(k, s, b.normed + hr * h * 2, f.w.head.q8, b.logits.ptr, n_head, c.logit_softcap);
++            }
+         } else {
+             try f.dense(f.w.head, b.normed + hr * h * 2, n_head, b.logits.ptr, .f32);
+             try ops.softcap(k, s, b.logits.ptr, n_head * nv, c.logit_softcap);
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 37692a72f..1797e48d8 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -96,9 +96,11 @@ pub const Kernels = struct {
+     q8dot_set: cuda.Function, // tf_ink2_q8dot_set: several 1-row q8dot calls in one grid
+     q8_tc: bool, // TF_INKLING2_Q8_TC (default on, sm_80+): single-pass Tensor Core int8 GEMM for 1..16 rows
+     q8_top1: bool, // TF_INKLING2_Q8_TOP1 (default on): fuse greedy post-softcap tile top-1 into lm_head epilogue
++    q8_cap_mask_skip: bool, // TF_INKLING2_Q8_CAP_MASK_SKIP (default off): structured-decode head tiles the grammar masks fully are not computed
+     q8_tc_bf16: [2]cuda.Function,
+     q8_tc_f32: [2]cuda.Function,
+     q8_tc_f32_cap: [2]cuda.Function,
++    q8_tc_f32_cap_masked: [2]cuda.Function, // TF_INKLING2_Q8_CAP_MASK_SKIP: tf_ink2_q8_tc_f32_cap_masked[_m2]
+     q8_tc_top1_cap: [2]cuda.Function,
+     q8_tc_set: [2]cuda.Function,
+     top1_parts: cuda.Function,
+@@ -175,9 +177,11 @@ pub const Kernels = struct {
+             .q8dot_set = try mod.function("tf_ink2_q8dot_set"),
+             .q8_tc = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_TC", true) and try d.currentCapability() >= 80,
+             .q8_top1 = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_TOP1", true),
++            .q8_cap_mask_skip = try @import("sys").environment.read(bool, "TF_INKLING2_Q8_CAP_MASK_SKIP", false),
+             .q8_tc_bf16 = .{ try mod.function("tf_ink2_q8_tc_bf16"), try mod.function("tf_ink2_q8_tc_bf16_m2") },
+             .q8_tc_f32 = .{ try mod.function("tf_ink2_q8_tc_f32"), try mod.function("tf_ink2_q8_tc_f32_m2") },
+             .q8_tc_f32_cap = .{ try mod.function("tf_ink2_q8_tc_f32_cap"), try mod.function("tf_ink2_q8_tc_f32_cap_m2") },
++            .q8_tc_f32_cap_masked = .{ try mod.function("tf_ink2_q8_tc_f32_cap_masked"), try mod.function("tf_ink2_q8_tc_f32_cap_masked_m2") },
+             .q8_tc_top1_cap = .{ try mod.function("tf_ink2_q8_tc_top1_cap"), try mod.function("tf_ink2_q8_tc_top1_cap_m2") },
+             .q8_tc_set = .{ try mod.function("tf_ink2_q8_tc_set"), try mod.function("tf_ink2_q8_tc_set_m2") },
+             .top1_parts = try mod.function("tf_ink2_top1_parts"),
+@@ -406,6 +410,21 @@ pub fn q8dotCap(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, out: u64
+     try goDep(k, k.q8_tc_f32_cap[@intFromBool(rows > 16)], s, .{ .x = @intCast((w.n + 15) / 16), .y = 1 }, 256, &a);
+ }
+ 
++/// q8dotCap with a per-row grammar mask `mask_bits` (device pointer into the pinned mask words, row r at
++/// mask_bits + r * mask_words * 4, token t's bit at word t / 32). A CTA whose 16 columns are masked out for every
++/// row writes nothing; the caller points mask_bits at this rank's span (the span's token ids are a multiple of 32,
++/// so word alignment holds) and must guarantee the grammar mask pass rewrites every masked position before the draw.
++pub fn q8dotCapMasked(k: *const Kernels, s: cuda.Stream, x: u64, w: Q8Linear, out: u64, rows: usize, cap: f32, mask_bits: u64, mask_words: usize) !void {
++    if (rows == 0 or rows > q8_tc_rows_max or w.k % q8_group != 0) return error.Inkling2Fp8Rows;
++    var a: cuda.Args = .{};
++    for ([_]u64{ x, w.codes, w.scale, out }) |v| a.add(v);
++    for ([_]i32{ int(rows), int(w.n), int(w.k) }) |v| a.add(v);
++    a.add(cap);
++    a.add(mask_bits);
++    a.add(int(mask_words));
++    try goDep(k, k.q8_tc_f32_cap_masked[@intFromBool(rows > 16)], s, .{ .x = @intCast((w.n + 15) / 16), .y = 1 }, 256, &a);
++}
++
+ pub fn top1PartsCount(n: usize) usize {
+     return (n + 15) / 16;
+ }
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index bb18ae7fd..1ec80f6b5 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -254,6 +254,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_ROCE_AR_BF16", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: one-round BF16 RoCE all-reduce for o_proj and MoE down when the BF16 payload fits the RoCE buffer, outputting BF16 directly from o_proj; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_TILES2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt rows' router and conv-tap row dots take tf_ink2_rowdot_tiles2, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_MERGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a decode row's 8-bit q, gate, r, k and v projections in one grid, the same bits; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_Q8_CAP_MASK_SKIP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: structured-decode head tiles fully masked by the grammar are not computed; bit-exact vs the masked baseline; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_Q8_TC", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_80: single-pass Tensor Core int8 GEMM for 1..16 decode rows and fused q/gate/r/k/v set; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_Q8_TOP1", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 with Q8_TC on all-greedy verify batches: fuse post-softcap tile top-1 into lm_head epilogue and batch greedy gather; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_GLOBAL_POOL_TOKENS", .scope = .inkling2, .kind = .u32, .forms = "total pooled global KV tokens shared across all slots in 1024-token pages (int4 KV cache; 0 = legacy contiguous per-slot global KV)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index f26dba122..7c0e3d553 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -148,6 +148,8 @@ const valid = [_]Case{
+     .{ .name = "TF_ROCE_HCA", .raw = "rocep1s0f0,rocep1s0f1", .n = 2 },
+     .{ .name = "TF_ROCE_HCA", .raw = "=mlx5_0:1", .n = 1 },
+     .{ .name = "TF_DRAMA_PREFILL_ROWS", .raw = " 128 ", .n = 128 },
++    .{ .name = "TF_INKLING2_Q8_CAP_MASK_SKIP", .raw = "0", .n = 0 },
++    .{ .name = "TF_INKLING2_Q8_CAP_MASK_SKIP", .raw = "1", .n = 1 },
+     .{ .name = "TF_DRAMA_REFERENCE_CACHE", .raw = "0", .n = 0 },
+     .{ .name = "TF_FLASHNEXT_GROUPED_ROWS", .raw = "0", .n = 0 },
+     .{ .name = "TF_FLASHNEXT_GROUPED_ROWS", .raw = "32", .n = 32 },

@@ -1,0 +1,329 @@
+# 0144 (on 0138) inkling2: history-independent DSpark draft grants for greedy requests (TF_INKLING2_GRANT_FIXED_COST)
+# Rebase of 0144 onto 0138 prod audit2 (3d6eb65f8 + 0138 prod patch): keeps BOTH behaviours. 0138 windows.zig had refactored allocate() to named prices/cap/least shared by allocateDrafts and its audit line, so 0144s windows hunk was hand-merged: fixed greedy rounds skip lone-cost live pricing, read grantRowMs/grantCapRows/grantLeastRows, and the dspark audit grant line gains cost_src=fixed|ema logging the price actually used (fixed: overhead 8.000 ms). Flags off = exactly 0138 behaviour. See runs/impl-20261206/PI-0144-ON0138.md.
+diff --git a/zig/src/core/lanes/config.zig b/zig/src/core/lanes/config.zig
+index 6257dbec4..6d1f010a2 100644
+--- a/zig/src/core/lanes/config.zig
++++ b/zig/src/core/lanes/config.zig
+@@ -14,6 +14,8 @@ pub const default_prior = [_]f64{ 0.85, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.5, 0.
+ pub const Model = struct {
+     fixed_draft_block: bool = false, // a positive draft depth runs one fixed block pass
+     learn_row_costs: bool = false, // shared_costs came from another machine: learn what a row costs here
++    fixed_grant_cost: bool = false, // greedy grants price from the pre-learning defaults, not learned costs (TF_INKLING2_GRANT_FIXED_COST)
++    fixed_grant_cost_log: bool = false, // log each verify grant decision (TF_INKLING2_GRANT_FIXED_COST_LOG)
+     allocate_shared_drafts: bool = false, // reserve useful shared head rows before a proposal pass
+     limit_shared_drafts: bool = false, // retain the cost rule's depth cap before reserving shared rows
+     root_copies: bool = false, // verified context copies precede head drafts and skip their proposal pass
+@@ -196,6 +198,8 @@ pub const Config = struct {
+                 .shared_step_ms = m.shared_step_ms,
+                 .depth_rate = if (m.depth_rate > 0) m.depth_rate else (Constants{}).depth_rate,
+                 .learn_rows = m.learn_row_costs,
++                .fixed_grant_cost = m.fixed_grant_cost,
++                .fixed_grant_cost_log = m.fixed_grant_cost_log,
+                 .draft_slack = if (m.draft_slack > 0) m.draft_slack else (Constants{}).draft_slack,
+                 .grant_slack = if (m.draft_slack > 0) m.draft_slack else (Constants{}).grant_slack,
+                 .short_slack = if (m.draft_slack > 0) m.draft_slack else (Constants{}).short_slack,
+diff --git a/zig/src/core/lanes/depth.zig b/zig/src/core/lanes/depth.zig
+index 8a945cf71..01f6f2c17 100644
+--- a/zig/src/core/lanes/depth.zig
++++ b/zig/src/core/lanes/depth.zig
+@@ -52,6 +52,12 @@ pub const Probe = struct {
+ /// A shared round's time past its forward: `ms` without its head steps, `head` the steps' modeled time.
+ pub const Overhead = struct { streams: u32, ms: f64, head: f64 = 0.0 };
+ 
++/// The overhead a rule with no observed round prices: overheadMs/fixedMs fall back to it before any learning
++/// (TF_INKLING2_GRANT_FIXED_COST seeds its fixed table from the same pre-learning defaults: this overhead,
++/// row_cost's 0 excess and uncapped rows before any round at a width, and no shared price before one is measured;
++/// the per-width forward costs stay the load-time shared_costs table).
++pub const default_overhead_ms: f64 = 8.0;
++
+ pub const Rule = struct {
+     pub const copyRows = @import("copy_rule.zig").rows;
+     gpa: Allocator,
+@@ -340,7 +346,7 @@ pub const Rule = struct {
+             tokens += try r.gainOf(whos[i]);
+             deepest = @max(deepest, out[i]);
+             const verify = r.shared_costs.get(@intFromFloat(@ceil(rows))) orelse break;
+-            const extra = (if (paired) |p| p.row else r.row_cost.extraMs(streams, sampled)) * (rows - @as(f64, @floatFromInt(streams)));
++            const extra = (if (paired) |p| p.row else r.grantRowMs(streams, sampled)) * (rows - @as(f64, @floatFromInt(streams)));
+             const now = tokens / (verify + (if (extra < 0) @max(extra, plain - verify) else extra) + fixed + holdMs(r.k.hold_costs, k + probes, deepest));
+             if (now > best) {
+                 best = now;
+@@ -400,13 +406,13 @@ pub const Rule = struct {
+         const ones = try r.gpa.alloc(u32, streams);
+         defer r.gpa.free(ones);
+         @memset(ones, 1);
+-        const head: alloc.HeadCost = .{ .step_ms = r.sharedStepMs(), .batched = r.batched_heads, .row_ms = r.row_cost.extraMs(whos.len, sampled), .least_rows = r.row_cost.leastRows(whos.len, sampled) };
++        const head: alloc.HeadCost = .{ .step_ms = r.sharedStepMs(), .batched = r.batched_heads, .row_ms = r.grantRowMs(whos.len, sampled), .least_rows = r.grantLeastRows(whos.len, sampled) };
+         const all_counts = if (paired) |p|
+-            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, if (r.k.fixed_draft_block) p.plain else p.fixed, r.row_cost.capRows(streams, sampled, @max(streams, r.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (r.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (r.k.fixed_draft_block) 0 else r.sharedStepMs(), .extra_step_ms = if (r.k.fixed_draft_block) 0 else r.draft_step_ms, .batched = r.batched_heads and pricedBatched(), .row_ms = p.row, .least_rows = r.row_cost.leastRows(streams, sampled) })
++            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, if (r.k.fixed_draft_block) p.plain else p.fixed, r.grantCapRows(streams, sampled, @max(streams, r.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (r.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (r.k.fixed_draft_block) 0 else r.sharedStepMs(), .extra_step_ms = if (r.k.fixed_draft_block) 0 else r.draft_step_ms, .batched = r.batched_heads and pricedBatched(), .row_ms = p.row, .least_rows = r.grantLeastRows(streams, sampled) })
+         else if (r.draft_step_ms != 0)
+-            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, r.overheadMs(whos.len, sampled), r.row_cost.capRows(whos.len, sampled, @max(whos.len, r.batch_rows)), .{ .step_ms = r.draft_step_ms, .batched = r.batched_heads and pricedBatched(), .free_first = true, .row_ms = r.row_cost.extraMs(whos.len, sampled), .least_rows = head.least_rows })
++            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, r.overheadMs(whos.len, sampled), r.grantCapRows(whos.len, sampled, @max(whos.len, r.batch_rows)), .{ .step_ms = r.draft_step_ms, .batched = r.batched_heads and pricedBatched(), .free_first = true, .row_ms = r.grantRowMs(whos.len, sampled), .least_rows = head.least_rows })
+         else
+-            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, r.fixedMs(whos.len, sampled), r.row_cost.capRows(whos.len, sampled, @max(whos.len, r.batch_rows)), head);
++            try alloc.allocateDrafts(r.gpa, ones, probs, r.shared_costs, r.fixedMs(whos.len, sampled), r.grantCapRows(whos.len, sampled, @max(whos.len, r.batch_rows)), head);
+         defer r.gpa.free(all_counts);
+         const counts = all_counts[0..whos.len];
+         if (streams == whos.len) r.probeShared(whos, most, counts);
+@@ -443,8 +449,30 @@ pub const Rule = struct {
+         }
+     }
+ 
++    /// TF_INKLING2_GRANT_FIXED_COST: a greedy round prices every grant input from the pre-learning defaults and the
++    /// load-time cost table, whatever rounds the server has run; a sampled round (any stream sampled) never does.
++    pub fn fixedGrant(r: *const Rule, sampled: bool) bool {
++        return r.k.fixed_grant_cost and !sampled;
++    }
++
++    pub fn grantRowMs(r: *const Rule, streams: usize, sampled: bool) f64 {
++        if (r.fixedGrant(sampled)) return 0;
++        return r.row_cost.extraMs(streams, sampled);
++    }
++
++    pub fn grantCapRows(r: *const Rule, streams: usize, sampled: bool, most: u64) u64 {
++        if (r.fixedGrant(sampled)) return most;
++        return r.row_cost.capRows(streams, sampled, most);
++    }
++
++    pub fn grantLeastRows(r: *const Rule, streams: usize, sampled: bool) u64 {
++        if (r.fixedGrant(sampled)) return 0;
++        return r.row_cost.leastRows(streams, sampled);
++    }
++
+     /// A plain measurement changes only the zero-draft option, never the existing drafted curve.
+     pub fn sharedPrice(r: *const Rule, streams: usize, sampled: bool) ?@import("shared_price.zig").Price {
++        if (r.fixedGrant(sampled)) return null;
+         if (streams < 2 or !r.plain_guard or r.confidence_floor != null) return null;
+         const head = if (r.nearest(streams, sampled)) |o| o.head else 0;
+         const row = r.row_cost.extraMs(streams, sampled);
+@@ -485,13 +513,15 @@ pub const Rule = struct {
+ 
+     /// A shared round's ms beyond its forward at this many streams (the nearest measured count, first seen on ties).
+     pub fn overheadMs(r: *const Rule, streams: usize, sampled: bool) f64 {
+-        const o = r.nearest(streams, sampled) orelse return 8.0;
++        if (r.fixedGrant(sampled)) return default_overhead_ms;
++        const o = r.nearest(streams, sampled) orelse return default_overhead_ms;
+         return o.ms + o.head;
+     }
+ 
+     /// overheadMs without the head steps the measured rounds drafted.
+     pub fn fixedMs(r: *const Rule, streams: usize, sampled: bool) f64 {
+-        const o = r.nearest(streams, sampled) orelse return 8.0;
++        if (r.fixedGrant(sampled)) return default_overhead_ms;
++        const o = r.nearest(streams, sampled) orelse return default_overhead_ms;
+         return o.ms;
+     }
+ 
+@@ -573,3 +603,63 @@ test {
+ test {
+     _ = @import("shared_step_test.zig");
+ }
++
++test "fixed grant cost: the same chances grant the same width whatever rounds ran before" {
++    const t = std.testing;
++    var table: Table = .{};
++    defer table.deinit(t.allocator);
++    for (1..33) |w| try table.put(t.allocator, @intCast(w), 10.0 + @as(f64, @floatFromInt(w)));
++    const make = struct {
++        fn call(fixed: bool, tbl: *Table) Rule {
++            return .{ .gpa = t.allocator, .k = .{ .learn_rows = true, .fixed_draft_block = true, .fixed_grant_cost = fixed }, .prior = &.{0.6}, .most_drafts = 7, .family_costs = tbl, .shared_costs = tbl, .mtp_step_ms = 0, .plain_guard = true, .node_probabilities = true, .batch_rows = 32 };
++        }
++    }.call;
++    // prior greedy traffic: dear lone rounds, measured shared prices, then rounds costing 5 ms a row past the table
++    const feed = struct {
++        fn call(r: *Rule) !void {
++            for (0..8) |_| try r.observeOverhead(1, 8, r.shared_costs.get(8).? + 500, false, 0);
++            for (0..4) |_| try r.observeShared(2, 2, r.shared_costs.get(2).? + 10, false, 0, true, false);
++            for (0..4) |_| try r.observeShared(2, 10, r.shared_costs.get(10).? + 50, false, 7, false, false);
++            for ([_]u64{ 2, 6, 10 }) |rows| {
++                for (0..8) |_| try r.observeOverhead(2, rows, r.shared_costs.get(@intCast(rows)).? + 5 * @as(f64, @floatFromInt(rows)), false, 0);
++            }
++        }
++    }.call;
++    const grant = struct {
++        fn call(r: *Rule, streams: usize) ![]u32 {
++            const chance = [_]f64{ 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65 };
++            const probs = [_][]const f64{ &chance, &chance };
++            const fixed_rows = [_]u32{ 1, 1 };
++            return alloc.allocateDrafts(t.allocator, fixed_rows[0..streams], probs[0..streams], r.shared_costs, r.overheadMs(streams, false), r.grantCapRows(streams, false, 32), .{ .row_ms = r.grantRowMs(streams, false), .least_rows = r.grantLeastRows(streams, false) });
++        }
++    }.call;
++    var pristine = make(true, &table);
++    defer pristine.deinit();
++    var hot = make(true, &table);
++    defer hot.deinit();
++    try feed(&hot);
++    var blind = make(false, &table);
++    defer blind.deinit();
++    try feed(&blind);
++    // the feeding took effect on the learned rule...
++    try t.expect(blind.overheadMs(1, false) > 100);
++    try t.expect(blind.grantRowMs(2, false) > 1);
++    try t.expect(blind.sharedPrice(2, false) != null);
++    // ...and none of it reaches a fixed greedy price
++    for ([_]usize{ 1, 2 }) |streams| {
++        try t.expectEqual(default_overhead_ms, hot.overheadMs(streams, false));
++        try t.expectEqual(pristine.overheadMs(streams, false), hot.overheadMs(streams, false));
++        try t.expectEqual(@as(f64, 0), hot.grantRowMs(streams, false));
++        try t.expectEqual(@as(u64, 32), hot.grantCapRows(streams, false, 32));
++        try t.expectEqual(@as(u64, 0), hot.grantLeastRows(streams, false));
++    }
++    try t.expect(hot.sharedPrice(2, false) == null);
++    try t.expect(!hot.fixedGrant(true)); // sampled rounds keep the learned prices
++    for ([_]usize{ 1, 2 }) |streams| {
++        const a = try grant(&pristine, streams);
++        defer t.allocator.free(a);
++        const b = try grant(&hot, streams);
++        defer t.allocator.free(b);
++        try t.expectEqualSlices(u32, a, b);
++    }
++}
+diff --git a/zig/src/core/lanes/depth_constants.zig b/zig/src/core/lanes/depth_constants.zig
+index 9f55bedfb..ff9c9a81a 100644
+--- a/zig/src/core/lanes/depth_constants.zig
++++ b/zig/src/core/lanes/depth_constants.zig
+@@ -5,6 +5,8 @@ pub const Constants = struct {
+ 
+     depth_rate: f64 = 0.15, // weight of the newest round in a depth's acceptance
+     learn_rows: bool = false, // shared_costs came from another machine: learn what a row costs here
++    fixed_grant_cost: bool = false, // TF_INKLING2_GRANT_FIXED_COST: greedy rounds price grants from the pre-learning defaults, not learned costs
++    fixed_grant_cost_log: bool = false, // TF_INKLING2_GRANT_FIXED_COST_LOG: log each verify grant decision in windows.allocate
+     depth_probe_every: u64 = 8, // rounds between probes one depth deeper
+     cost_rate: f64 = 0.2, // weight of the newest round in a depth's measured time
+     plain_margin: f64 = 1.05, // a drafted depth must beat plain rounds' tokens a ms by this much
+diff --git a/zig/src/core/lanes/shared_drafts.zig b/zig/src/core/lanes/shared_drafts.zig
+index 2757c6c5b..518e9c595 100644
+--- a/zig/src/core/lanes/shared_drafts.zig
++++ b/zig/src/core/lanes/shared_drafts.zig
+@@ -60,9 +60,9 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
+     }
+     const paired = e.rule.sharedPrice(live, sampled);
+     const counts = if (paired) |p|
+-        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, if (e.rule.k.fixed_draft_block) p.plain else p.fixed, e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (e.rule.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.mtp_step_ms, .extra_step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.draft_step_ms, .batched = e.cfg.draft_streams and alloc.pricedBatched(), .heads = neural, .row_ms = p.row, .least_rows = e.rule.row_cost.leastRows(live, sampled) })
++        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, if (e.rule.k.fixed_draft_block) p.plain else p.fixed, e.rule.grantCapRows(live, sampled, @max(live, e.cfg.batch_rows)), .{ .plain_ms = p.plain, .block_ms = if (e.rule.k.fixed_draft_block) p.fixed + p.head - p.plain else 0, .step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.mtp_step_ms, .extra_step_ms = if (e.rule.k.fixed_draft_block) 0 else e.cfg.draft_step_ms, .batched = e.cfg.draft_streams and alloc.pricedBatched(), .heads = neural, .row_ms = p.row, .least_rows = e.rule.grantLeastRows(live, sampled) })
+     else
+-        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, e.rule.overheadMs(@intCast(live), sampled), e.rule.row_cost.capRows(live, sampled, @max(live, e.cfg.batch_rows)), .{ .row_ms = e.rule.row_cost.extraMs(live, sampled), .least_rows = e.rule.row_cost.leastRows(live, sampled) });
++        try alloc.allocateDrafts(a, fixed, probs, &e.cfg.shared_costs, e.rule.overheadMs(@intCast(live), sampled), e.rule.grantCapRows(live, sampled, @max(live, e.cfg.batch_rows)), .{ .row_ms = e.rule.grantRowMs(live, sampled), .least_rows = e.rule.grantLeastRows(live, sampled) });
+     for (heads, out) |i, *budget| {
+         budget.* = if (neural[i]) counts[i] else 0;
+     }
+diff --git a/zig/src/core/lanes/shared_price.zig b/zig/src/core/lanes/shared_price.zig
+index a60cbc8a6..7334063a9 100644
+--- a/zig/src/core/lanes/shared_price.zig
++++ b/zig/src/core/lanes/shared_price.zig
+@@ -103,6 +103,8 @@ fn blend(to: *?Point, v: Point) void {
+ 
+ /// Explicit confidence, custom family trim and forced tokens retain their own policies.
+ pub fn calibrate(e: anytype, plans: anytype) !bool {
++    // fixed greedy pricing needs no measured plain price, and a calibration round would cut a greedy verify by history
++    if (e.rule.k.fixed_grant_cost and !@import("windows.zig").anySampled(plans)) return false;
+     if (!e.cfg.timed or !e.cfg.plain_guard or e.cfg.draft_confidence != null or
+         e.trim != null or plans.len < 2 or e.cfg.shared_costs.empty()) return false;
+     for (plans) |p| if (p.kind == .forced or p.stream.rounds == 0) return false;
+diff --git a/zig/src/core/lanes/windows.zig b/zig/src/core/lanes/windows.zig
+index 8fb4594db..d3621832a 100644
+--- a/zig/src/core/lanes/windows.zig
++++ b/zig/src/core/lanes/windows.zig
+@@ -323,7 +323,10 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+     };
+     const untimed: @import("table.zig").Table = .{};
+     const explicit = e.cfg.draft_confidence != null;
+-    const live = plans.len == 1 and lone_costs.enabled(e, plans[0]);
++    const sampled = anySampled(plans);
++    const fixed_price = e.rule.fixedGrant(sampled);
++    // fixed greedy pricing never reads a lone stream's measured rounds (or seeded kept prices from earlier streams)
++    const live = !fixed_price and plans.len == 1 and lone_costs.enabled(e, plans[0]);
+     if (live and !plans[0].stream.prices_seeded) {
+         const s = plans[0].stream;
+         s.prices_seeded = true;
+@@ -332,12 +335,11 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+     }
+     const own = if (live) try lone_costs.prices(e, plans[0]) else untimed;
+     const costs = if (explicit) &untimed else if (live) &own else &e.cfg.shared_costs;
+-    const sampled = anySampled(plans);
+     const overhead = if (explicit or live) 0 else e.rule.overheadMs(plans.len, sampled);
+     const paired = if (explicit or live) null else e.rule.verifyPrice(plans.len, sampled);
+-    const prices = grantPrices(paired, overhead, if (explicit or live) 0 else e.rule.row_cost.extraMs(plans.len, sampled));
+-    const cap: u64 = if (explicit or live) @max(plans.len, e.cfg.batch_rows) else e.rule.row_cost.capRows(plans.len, sampled, @max(plans.len, e.cfg.batch_rows));
+-    const least: u64 = if (explicit or live) 0 else e.rule.row_cost.leastRows(plans.len, sampled);
++    const prices = grantPrices(paired, overhead, if (explicit or live) 0 else e.rule.grantRowMs(plans.len, sampled));
++    const cap: u64 = if (explicit or live) @max(plans.len, e.cfg.batch_rows) else e.rule.grantCapRows(plans.len, sampled, @max(plans.len, e.cfg.batch_rows));
++    const least: u64 = if (explicit or live) 0 else e.rule.grantLeastRows(plans.len, sampled);
+     const counts = try alloc.allocateDrafts(a, fixed, probs, costs, prices.overhead, cap, .{ .plain_ms = prices.plain, .row_ms = prices.row, .least_rows = least });
+     const trial = if (live) lone_costs.probe(e, plans[0]) else null;
+     if (trial) |count| {
+@@ -356,11 +358,22 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
+     if (auditGrant()) {
+         // The 0138 DSpark audit's grant line: the chances this decision was fed (already host probs, no download),
+         // the overhead/plain/row prices and row caps it was fed, and the width it granted, per held head. `pos` is
+-        // the plan's position, which is the preceding dspark audit block's anchor for the same stream.
++        // the plan's position, which is the preceding dspark audit block's anchor for the same stream. `cost_src`
++        // says which prices fed it: `fixed` when TF_INKLING2_GRANT_FIXED_COST priced this (greedy) round from the
++        // pre-learning defaults, else `ema` for the learned prices; the logged overhead/plain/row are the values
++        // actually used either way (the rule's grant pricing is guarded, so with the flag on they are the fixed ones).
+         const rule_overhead = e.rule.overheadMs(plans.len, sampled);
+         for (plans, counts, probs) |p, c, pr| {
+             if (p.kind != .head) continue;
+-            std.log.info("dspark audit grant pos={d} held={d} granted={d} streams={d} sampled={d} mode={s} overhead={d:.3} plain={d:.3} row={d:.3} rule_overhead={d:.3} least={d} cap={d} chances={any}", .{ p.position, p.count(), c, plans.len, @intFromBool(sampled), if (paired != null) "paired" else if (live) "live" else if (explicit) "explicit" else "plain", prices.overhead, prices.plain, prices.row, rule_overhead, least, cap, pr });
++            std.log.info("dspark audit grant pos={d} held={d} granted={d} streams={d} sampled={d} mode={s} cost_src={s} overhead={d:.3} plain={d:.3} row={d:.3} rule_overhead={d:.3} least={d} cap={d} chances={any}", .{ p.position, p.count(), c, plans.len, @intFromBool(sampled), if (paired != null) "paired" else if (live) "live" else if (explicit) "explicit" else "plain", if (fixed_price) "fixed" else "ema", prices.overhead, prices.plain, prices.row, rule_overhead, least, cap, pr });
++        }
++    }
++    if (e.rule.k.fixed_grant_cost_log) {
++        for (plans, counts, probs, 0..) |p, c, pr, i| {
++            var out: std.Io.Writer.Allocating = .init(a);
++            defer out.deinit();
++            for (pr, 0..) |chance, j| try out.writer.print("{s}{d:.3}", .{ if (j > 0) "," else "", chance });
++            std.log.info("grant price: streams={d} sampled={d} fixed={d} plan={d} granted={d} held={d} overhead_ms={d:.3} chances={s}", .{ plans.len, @intFromBool(sampled), @intFromBool(fixed_price), i, c, p.count(), prices.overhead, out.written() });
+         }
+     }
+     for (plans, counts, probs) |*p, c, pr| {
+diff --git a/zig/src/families/inkling2/lanes.zig b/zig/src/families/inkling2/lanes.zig
+index 3318fba9a..87300a297 100644
+--- a/zig/src/families/inkling2/lanes.zig
++++ b/zig/src/families/inkling2/lanes.zig
+@@ -107,6 +107,9 @@ pub const Lanes = struct {
+         const shared = costs.read("TF_INKLING2_SHARED_COSTS", &costs.shared);
+         // dsv41 0143 ported: price shared-round rows from rounds the server has actually run, not only the table
+         const learn = @import("sys").environment.read(bool, "TF_INKLING2_LEARN_ROW_COSTS", false) catch false;
++        // greedy grants at the pre-learning costs, so a verify width never depends on rounds that ran before
++        const fixed_grant = @import("sys").environment.read(bool, "TF_INKLING2_GRANT_FIXED_COST", false) catch false;
++        const fixed_grant_log = @import("sys").environment.read(bool, "TF_INKLING2_GRANT_FIXED_COST_LOG", false) catch false;
+         // TF_INKLING2_COPY_DRAFTS (opt-in): core's verified context copies, priced against the stream's own plain
+         // rounds; the target verifies every copied token, so greedy output keeps its bits
+         const copies = @import("sys").environment.read(bool, "TF_INKLING2_COPY_DRAFTS", false) catch false;
+@@ -115,6 +118,8 @@ pub const Lanes = struct {
+             .window_costs_lone = lone.len > 0,
+             .shared_costs = shared,
+             .learn_row_costs = learn,
++            .fixed_grant_cost = fixed_grant,
++            .fixed_grant_cost_log = fixed_grant_log,
+             .copy_drafts = copies,
+             .copy_guard = copies,
+             .exact_width = max_rows,
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index 20d84266b..a9f5e78bd 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -211,6 +211,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_VERIFY_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each verify forward's rows, streams and ms, and each DSpark hold's; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_LONE_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a lone stream's verify window ms by its rows, for the depth rule (unset: none)" },
+     .{ .name = "TF_INKLING2_LEARN_ROW_COSTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the depth rule learns each shared round's per-row cost from the rounds it serves and prices rows with it, seeded from TF_INKLING2_SHARED_COSTS; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_GRANT_FIXED_COST", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a greedy (non-sampled) round's verify grant and shared draft budgets price rows from the fixed per-width table (TF_INKLING2_SHARED_COSTS) plus the pre-learning 8 ms overhead, never the learned overhead, row-cost or shared prices, so the same chances grant the same width whatever ran before; sampled and mixed rounds unchanged; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_GRANT_FIXED_COST_LOG", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: log one line per verify grant decision (streams, sampled, fixed or learned pricing, granted and held drafts, overhead ms used, chances); unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROUND_PROFILE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: /metrics carries engine_rounds_total and engine_step/verify/draft seconds; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_SHARED_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a shared verify forward's ms by its total rows, for the depth rule (unset: none)" },
+     .{ .name = "TF_INKLING2_DSPARK_DEBUG", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each DSpark block's drafts and its features' scale; unset or blank is 0)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index de96c9bf9..5a12b111c 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -149,6 +149,8 @@ const valid = [_]Case{
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "0", .n = 0 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_TOPK_EXCHANGE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_GRANT_FIXED_COST", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_GRANT_FIXED_COST_LOG", .raw = "1", .n = 1 },
+     .{ .name = "TF_NEMOTRON_RANK", .raw = "0", .n = 0 },
+     .{ .name = "TF_NEMOTRON_WORLD", .raw = "4294967295", .n = 4294967295 },
+     .{ .name = "TF_NEMOTRON_WIDE_ROUNDS", .raw = "0", .n = 0 },

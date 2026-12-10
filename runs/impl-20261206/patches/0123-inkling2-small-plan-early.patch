@@ -1,0 +1,121 @@
+From 4899783cb5cbfc02997ab645513b322cabfde107 Mon Sep 17 00:00:00 2001
+From: colum <noreply@localhost>
+Date: Sun, 6 Dec 2026 18:37:56 -0800
+Subject: [PATCH] 0123 inkling2: TF_INKLING2_PLAN_EARLY sends the absorb step
+ before rank 0's absorb passes
+
+The per-round plan handoff to the other rank is rank 0's NCCL step broadcasts
+(follow.Link; 3.76 a round). The captures in runs/review-20261205/arbcast.txt
+show sends after the round's gather queueing behind rank 0's absorb passes:
+among all such broadcasts the kernel-start-minus-API-call medians are 105.6
+us at x1 and 258.1 at x4 (the first send is prompt at x1, 0.1 us, and itself
+queues 266.6 us at x4). The absorb step (dspark.absorbFn's tell) is
+enqueued after rank 0's own absorb passes, so the broadcast kernel queues
+behind them (the drafter absorb is about 100 us at x1, 265 at x4). Rank 1 then
+starts its absorb only after that queue plus the ~115 us NCCL delivery, and the
+joint hold (its collectives) waits behind it.
+
+TF_INKLING2_PLAN_EARLY=1 (default 0) tells the split absorb step before this
+rank's passes, the order follow.Leader.draft documents ("before rank 0 runs its
+own part") and holdFn already uses: the broadcast then overlaps the absorb
+across ranks instead of queueing behind it. The step's words are built from the
+request items before any pass runs, and the chunking is unchanged, so the
+messages and every rank's state updates are identical to today; only the send's
+placement moves. Default 0 keeps today's call order bit-for-bit.
+
+Flag semantics: TF_INKLING2_PLAN_EARLY, read in dspark.load like the other
+TF_INKLING2_DSPARK_* toggles, inert without a split drafter (tell is a no-op).
+Bit-expectation: bit-exact (timing only).
+---
+ zig/src/families/inkling2/dspark.zig | 32 +++++++++++++++++++++-------
+ zig/src/platform/environment.zig     |  1 +
+ 2 files changed, 25 insertions(+), 8 deletions(-)
+
+diff --git a/zig/src/families/inkling2/dspark.zig b/zig/src/families/inkling2/dspark.zig
+index 3b0b20492..052b17035 100644
+--- a/zig/src/families/inkling2/dspark.zig
++++ b/zig/src/families/inkling2/dspark.zig
+@@ -385,6 +385,7 @@ pub const Drafter = struct {
+     chances_on: bool = false, // TF_INKLING2_DSPARK_CHANCES: each draft's probability (logged with TF_INKLING2_VERIFY_TRACE)
+     grant: bool = false, // TF_INKLING2_DSPARK_GRANT: the depth rule prices verify rows by them (needs chances_on)
+     calib: bool = false, // TF_INKLING2_DSPARK_CALIB: a draft's chance from its p through calib_table, not p itself
++    plan_early: bool = false, // TF_INKLING2_PLAN_EARLY: split absorb steps told before this rank's passes
+     sums: u64 = 0, // fp32 [max_batch][V / 4096]: tf_ink2s_lse_part's block sums
+     chance_dev: u64 = 0, // fp32 [max_batch][block]: the walk's chances
+     step_ms: f64 = 0, // a timed block's ms / depth: the depth rule prices a drafted round by it (fixed block)
+@@ -569,6 +570,7 @@ pub const Drafter = struct {
+         x.chances_on = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_CHANCES", true);
+         x.grant = x.chances_on and try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_GRANT", true);
+         x.calib = try @import("sys").environment.read(bool, "TF_INKLING2_DSPARK_CALIB", false);
++        x.plan_early = try @import("sys").environment.read(bool, "TF_INKLING2_PLAN_EARLY", false);
+         if (split == null) {
+             x.chances_on = false; // the chance kernels follow the split pick (TP=2) only
+             x.grant = false;
+@@ -1294,6 +1296,9 @@ pub const Drafter = struct {
+         const x = self(ptr);
+         var words: [follow_steps.put_ids]u32 = undefined; // split: the items the other rank absorbs alike
+         var nw: usize = 0;
++        // TF_INKLING2_PLAN_EARLY: the step goes out before this rank's passes (holdFn's order), so the broadcast
++        // overlaps the absorb instead of queueing behind it on the target's stream.
++        const early = x.plan_early and x.split != null;
+         for (items) |item| {
+             const l = x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown;
+             const f = item.features;
+@@ -1302,7 +1307,6 @@ pub const Drafter = struct {
+             if (f.rows == 0) continue;
+             if (item.start + f.rows > x.context) return error.DraftContextGap;
+             if (item.start > l.end or l.end == 0) l.from = item.start; // a gap (a resumed prompt): attend from here
+-            const sl = &x.slots.items[l.slot];
+             const plen = item.stream.prompt().len;
+             const global_only = item.prompt and plen > 1025 and item.start + f.rows <= plen - 1 - 1024;
+             if (x.split != null) {
+@@ -1315,15 +1319,27 @@ pub const Drafter = struct {
+                 words[nw..][0..item_words].* = .{ @intCast(l.slot), src[0], src[1], @intCast(item.start), rows_word };
+                 nw += item_words;
+             }
+-            try x.absorbAll(sl, l.slot, f.buffer + f.offset, item.start, f.rows, global_only);
+-            if (x.debug) try x.logFeatures(f.buffer + f.offset + (f.rows - 1) * row_bytes, item.start + f.rows - 1, item.follow);
+-            if (x.chances_on and @import("lanes.zig").trace()) std.log.info("dspark absorb slot={d} rows={d}", .{ l.slot, f.rows });
+-            l.end = item.start + f.rows; // rows past a rewound end are rewritten in place
+-            l.held = 0;
+-            l.walk_ready = false;
+-            l.chance_n = 0;
++            if (!early) try x.absorbOne(item, l);
+         }
+         if (nw > 0) try x.tell(.absorb, 0, words[0..nw]);
++        if (early) for (items) |item| {
++            if (item.features.rows == 0) continue;
++            try x.absorbOne(item, x.lanes.getPtr(item.stream) orelse return error.DraftStreamUnknown);
++        };
++    }
++
++    /// One item's passes into the slot's caches, then the lane's marks; its step's words do not depend on them.
++    fn absorbOne(x: *Drafter, item: dr.Absorb, l: *LaneState) !void {
++        const f = item.features;
++        const plen = item.stream.prompt().len;
++        const global_only = item.prompt and plen > 1025 and item.start + f.rows <= plen - 1 - 1024;
++        try x.absorbAll(&x.slots.items[l.slot], l.slot, f.buffer + f.offset, item.start, f.rows, global_only);
++        if (x.debug) try x.logFeatures(f.buffer + f.offset + (f.rows - 1) * row_bytes, item.start + f.rows - 1, item.follow);
++        if (x.chances_on and @import("lanes.zig").trace()) std.log.info("dspark absorb slot={d} rows={d}", .{ l.slot, f.rows });
++        l.end = item.start + f.rows; // rows past a rewound end are rewritten in place
++        l.held = 0;
++        l.walk_ready = false;
++        l.chance_n = 0;
+     }
+ 
+     /// Split: this rank's fp32 partial of `w` (its K columns) into its slot of the gather, every rank's slot
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index bb18ae7fd..7ff7ebe82 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -204,6 +204,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_DSPARK_TP2", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 at two ranks: the DSpark drafter splits its heads, key heads and intermediate rows over both ranks as the target does, scores draft logits on each rank's resident head rows and picks over the ranks' (value, id) pairs; 0: rank 0 drafts alone with its own whole-vocabulary head; unset or blank is 1 at two ranks, 0 otherwise)" },
+     .{ .name = "TF_INKLING2_LINK_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: every rank logs each step rank 0 sends over the link or this rank receives: kind, ids, depth, a, slot; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_LINK_ENVELOPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: pack header + up to 80 ids into one 384-byte broadcast envelope instead of two broadcasts; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_PLAN_EARLY", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 at a split drafter: rank 0 sends each absorb step before its own absorb passes, so the broadcast overlaps them instead of queueing behind them; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_VERIFY_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each verify forward's rows, streams and ms, and each DSpark hold's; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_LONE_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a lone stream's verify window ms by its rows, for the depth rule (unset: none)" },
+     .{ .name = "TF_INKLING2_LEARN_ROW_COSTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the depth rule learns each shared round's per-row cost from the rounds it serves and prices rows with it, seeded from TF_INKLING2_SHARED_COSTS; unset or blank is 0)" },
+-- 
+2.56.1
+

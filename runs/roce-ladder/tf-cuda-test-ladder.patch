@@ -1,0 +1,111 @@
+# tf-cuda-test roce-gather ladder knobs for the 0140 rail measurement (runs/roce-ladder/, Job C 2026-12-08).
+# Test-tool only: adds ROCE_LADDER=1 per-call timing (median+p99 a size a path, both ranks), ROCE_LADDER_SIZES
+# (comma list, default 16B,1,4,9,16,36,48,64,72,96,128 KiB shard), ROCE_LADDER_CALLS (default 2000) and
+# ROCE_LADDER_SKEW_MS (rank-1 pre-call sleep ms; skewed arrivals). Default off = stock harness byte-identical.
+# Rail arms need no code: TF_ROCE_HCA=<one function> per rail (restart the pair) and, with the 0140 engine
+# patch in the image, TF_INKLING2_ROCE_ONE_RAIL_BYTES=<threshold>. Base: piq HEAD b33841e93.
+diff --git a/zig/tests/cuda/roce_gather_tests.zig b/zig/tests/cuda/roce_gather_tests.zig
+index 4b84db1ed..89d52d774 100644
+--- a/zig/tests/cuda/roce_gather_tests.zig
++++ b/zig/tests/cuda/roce_gather_tests.zig
+@@ -17,6 +17,92 @@ const mixed_sizes = [_]usize{ 16384, 32768, 65536, 16384, 32768, 65536, 4096, 16
+ /// The recipe's GO gate on time: a 32 KiB-a-rank gather in at most this many microseconds (printed, not failed).
+ const go_us_32k: f64 = 25.0;
+ 
++// --- RoCE rail ladder (0140 measurement, runs/roce-ladder/; all knobs default-off = stock behaviour above) ---
++// ROCE_LADDER=1: after the stock phases, time per-call (event pair a call, host-synced) at ROCE_LADDER_SIZES
++// (comma list of shard bytes a rank, default the ladder in ladder.sh) and print one machine line a size:
++//   LADDER rank=R size=N roce_med=.. roce_p99=.. nccl_med=.. nccl_p99=.. calls=C skew_ms=S
++// ROCE_LADDER_SKEW_MS=n: rank 1 sleeps n ms before each timed call (skewed arrivals); rank 0 times the same
++// calls (its per-call time then includes the wait for the late peer -- the arrival-skew cost 0140 asks about).
++// Rail selection stays the engine's: TF_ROCE_HCA naming one function (rail A/B arms, restart a pair) and the
++// 0140 threshold TF_INKLING2_ROCE_ONE_RAIL_BYTES (needs the 0140 patch in the image); ladder.sh drives both.
++const ladder_sizes_default = [_]usize{ 16, 1024, 4096, 9216, 16384, 36864, 49152, 65536, 73728, 98304, 131072 };
++
++fn ladderOn() bool {
++    const s = std.c.getenv("ROCE_LADDER") orelse return false;
++    return std.mem.eql(u8, std.mem.span(s), "1");
++}
++
++fn ladderSkewMs(rank: usize) u64 {
++    if (rank == 0) return 0;
++    const s = std.c.getenv("ROCE_LADDER_SKEW_MS") orelse return 0;
++    return std.fmt.parseInt(u64, std.mem.trim(u8, std.mem.span(s), " \t"), 10) catch 0;
++}
++
++fn ladderSizes(buf: []usize) []const usize {
++    const s = std.c.getenv("ROCE_LADDER_SIZES") orelse return ladder_sizes_default[0..@min(buf.len, ladder_sizes_default.len)];
++    var n: usize = 0;
++    var it = std.mem.splitScalar(u8, std.mem.span(s), ',');
++    while (it.next()) |tok| {
++        if (n >= buf.len) break;
++        const v = std.fmt.parseInt(usize, std.mem.trim(u8, tok, " \t"), 10) catch continue;
++        if (v > 0 and v % 16 == 0) { buf[n] = v; n += 1; }
++    }
++    return if (n == 0) ladder_sizes_default[0..@min(buf.len, ladder_sizes_default.len)] else buf[0..n];
++}
++
++fn pct99(sorted: []f64) f64 {
++    if (sorted.len == 0) return 0;
++    const i = @min(sorted.len - 1, (sorted.len * 99) / 100);
++    return sorted[i];
++}
++
++/// Per-call ladder timing (0140): ROCE_LADDER_SIZES x both paths, ROCE_LADDER_CALLS calls a size a path
++/// (default 2000, warmed 200). Per-call events + a host sync a call: the medians are NOT the stock chain
++/// medians (they include launch/sync latency) -- compare paths and sizes within this phase only.
++fn ladder(gpu: Gpu, g: *cuda.tp_group.Group, s: cuda.Stream, rank: usize, world: usize) !void {
++    const a = gpu.gpa;
++    const skew_ms = ladderSkewMs(rank);
++    const calls_env = std.c.getenv("ROCE_LADDER_CALLS");
++    const calls: usize = if (calls_env) |v| std.fmt.parseInt(usize, std.mem.trim(u8, std.mem.span(v), " \t"), 10) catch 2000 else 2000;
++    var sizebuf: [64]usize = undefined;
++    const ladder_sizes = ladderSizes(&sizebuf);
++    var t0 = try cuda.Event.init(gpu.d, true);
++    defer t0.deinit();
++    var t1 = try cuda.Event.init(gpu.d, true);
++    defer t1.deinit();
++    var mine = try cuda.DeviceBuffer.alloc(gpu.d, cap);
++    defer mine.free();
++    var all = try cuda.DeviceBuffer.alloc(gpu.d, world * cap);
++    defer all.free();
++    const samples = try a.alloc(f64, calls);
++    defer a.free(samples);
++    for (ladder_sizes) |n| {
++        if (n > cap) continue; // past the RoCE cap NCCL carries it; the ladder stays in-cap by design
++        var med: [2]f64 = undefined;
++        var p99: [2]f64 = undefined;
++        for (0..2) |which| {
++            for (0..@as(usize, 200)) |_| { // warm
++                if (which == 0) try g.allGather(s, mine.ptr, all.ptr, n) else try g.lib.check(g.lib.api.ncclAllGather(mine.ptr, all.ptr, n, .u8, g.comm, s.handle), "ncclAllGather");
++            }
++            try s.synchronize();
++            try g.check();
++            for (0..calls) |i| {
++                if (skew_ms > 0) std.Io.sleep(gpu.io, .fromMilliseconds(@intCast(skew_ms)), .awake) catch {};
++                try t0.record(s);
++                if (which == 0) try g.allGather(s, mine.ptr, all.ptr, n) else try g.lib.check(g.lib.api.ncclAllGather(mine.ptr, all.ptr, n, .u8, g.comm, s.handle), "ncclAllGather");
++                try t1.record(s);
++                try t1.synchronize();
++                samples[i] = @as(f64, try cuda.Event.elapsedMs(t0, t1)) * 1000.0;
++            }
++            std.mem.sort(f64, samples, {}, struct { fn l(_: void, x: f64, y: f64) bool { return x < y; } }.l);
++            med[which] = samples[calls / 2];
++            p99[which] = pct99(samples);
++        }
++        try g.check();
++        std.debug.print("LADDER rank={d} size={d} roce_med={d:.2} roce_p99={d:.2} nccl_med={d:.2} nccl_p99={d:.2} calls={d} skew_ms={d}\n", .{ rank, n, med[0], p99[0], med[1], p99[1], calls, skew_ms });
++    }
++}
++
+ /// Rank `rank`'s shard for a case: bytes that differ by rank, size and seed.
+ fn shard(out: []u8, seed: u64, rank: usize) void {
+     var rng = std.Random.DefaultPrng.init(seed *% 1000003 +% rank *% 7919 +% out.len);
+@@ -72,6 +158,7 @@ pub fn run(gpu: Gpu, rank: usize, world: usize) !void {
+ 
+     try replays(gpu, &g, s, rank, world);
+     const mismatches = try mixed(gpu, &g, s, rank, world, mine, by_group, by_nccl, host, got, want);
++    if (ladderOn()) try ladder(gpu, &g, s, rank, world);
+     const us_32k = try timing(gpu, &g, s, rank, world);
+     std.debug.print("RESULT roce-gather world {d} rank {d}: 32 KiB a rank RoCE {d:.1} us a call (GO at most {d:.1}), {d} mixed-size calls, {d} mismatch(es) (GO 0)\n", .{ world, rank, us_32k, go_us_32k, mixed_calls, mismatches });
+     try check.expect(mismatches == 0, "roce-gather rank {d}: {d} of {d} mixed-size calls differed from NCCL's rows", .{ rank, mismatches, mixed_calls });

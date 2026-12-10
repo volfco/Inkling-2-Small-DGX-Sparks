@@ -1,0 +1,309 @@
+From 5a8e594dab459cba474122d0b6827e485ac17378 Mon Sep 17 00:00:00 2001
+From: worker <worker@localhost>
+Date: Sun, 6 Dec 2026 18:03:47 -0800
+Subject: [PATCH] 0127 inkling2: EXL3 decode experts on an ldg
+ (ld.global.nc.L1::no_allocate.v4) load path and a SWZ=2 grid, behind
+ TF_INKLING2_EXL3_LDG / _SWZ
+
+The grouped decode experts (tf_exl3_grouped_dec_1{,t,_si} family) read their k tiles through a per-warp cp.async ring.
+TF_INKLING2_EXL3_LDG=1 takes tf_common::ld_nc (ld.global.nc.L1::no_allocate.v4) into the same ring words instead,
+each lane holding the next two tiles' 16-byte piece in registers so the load latency sits under the decode work;
+GB10 measured ldg reads ahead of cp.async (runs/w4/RESULTS.md) and the killed 0118 (width-specialized _k4/_k6/_k8 on
+a two-step buffer) lost in its unpack loop, not on the load itself.
+
+TF_INKLING2_EXL3_SWZ=0..2 picks the decode grid (unset: DEC_SWAP's value, so today's default is unchanged): 2 takes
+the column block on x, zz on y and the item on z. The grid only permutes which blockIdx carries (item, block, zz);
+dec_body's split and mat come from zz, z's partial slots key on (split, mat, row, column) and split-k is launch-side,
+so every grid and both load paths are bit-for-bit tf_exl3_grouped_dec_1's (verified statically: same ring words, sums
+and reduction order). The default kernels' symbols and SASS are untouched; the 8 variants are new kernels.
+
+Bit-expectation: bit-exact.
+---
+ zig/kernels/cuda/exl3_experts.cu      | 21 ++++++++
+ zig/kernels/cuda/exl3_grouped_dec.cuh | 72 +++++++++++++++++++++++++--
+ zig/src/cuda/exl3_experts.zig         | 18 +++++--
+ zig/src/families/inkling2/experts.zig | 34 ++++++++++---
+ zig/src/platform/environment.zig      |  2 +
+ zig/src/platform/environment_test.zig |  2 +
+ 6 files changed, 136 insertions(+), 13 deletions(-)
+
+diff --git a/zig/kernels/cuda/exl3_experts.cu b/zig/kernels/cuda/exl3_experts.cu
+index 4d045033f..243c5db0b 100644
+--- a/zig/kernels/cuda/exl3_experts.cu
++++ b/zig/kernels/cuda/exl3_experts.cu
+@@ -444,6 +444,27 @@ extern "C" __global__ void tf_exl3_grouped_dec_1t_si(tf_exl3::GroupedArgs a) {
+     tf_exl3::dec_body<1, GROUPED_LOAD, true>(a, blockIdx.y, blockIdx.x, blockIdx.z);
+ }
+ 
++// TF_INKLING2_EXL3_SWZ=2 and TF_INKLING2_EXL3_LDG's variants of the four kernels above, one kernel a (grid, load
++// path, shared-input) pair so the default kernels' SASS stays as it was. A grid only permutes which blockIdx carries
++// (item, block, zz): dec_body's split and mat come from zz alone, z's partial slots key on (split, mat, row, column)
++// and the split-k counts are launch-side, so every variant makes bit-for-bit tf_exl3_grouped_dec_1's z at any grid
++// (the reduction order follows z's layout, not the CTA order). The ldg variants read the k tiles with
++// ld.global.nc.L1::no_allocate.v4 into the cp.async ring's words (warp_tiles_ring_ldg), also bit-for-bit.
++#define TF_EXL3_DEC_VAR(NAME, U, N, Z, LDG_, SI_)                                                            \
++    extern "C" __global__ void NAME(tf_exl3::GroupedArgs a) {                                                 \
++        tf_pdl::enter();                                                                                     \
++        tf_exl3::dec_body<1, GROUPED_LOAD, SI_, LDG_>(a, U, N, Z);                                            \
++    }
++TF_EXL3_DEC_VAR(tf_exl3_grouped_dec_1z, blockIdx.z, blockIdx.x, blockIdx.y, false, false)
++TF_EXL3_DEC_VAR(tf_exl3_grouped_dec_1z_si, blockIdx.z, blockIdx.x, blockIdx.y, false, true)
++TF_EXL3_DEC_VAR(tf_exl3_grouped_dec_1_ldg, blockIdx.x, blockIdx.y, blockIdx.z, true, false)
++TF_EXL3_DEC_VAR(tf_exl3_grouped_dec_1_ldg_si, blockIdx.x, blockIdx.y, blockIdx.z, true, true)
++TF_EXL3_DEC_VAR(tf_exl3_grouped_dec_1t_ldg, blockIdx.y, blockIdx.x, blockIdx.z, true, false)
++TF_EXL3_DEC_VAR(tf_exl3_grouped_dec_1t_ldg_si, blockIdx.y, blockIdx.x, blockIdx.z, true, true)
++TF_EXL3_DEC_VAR(tf_exl3_grouped_dec_1z_ldg, blockIdx.z, blockIdx.x, blockIdx.y, true, false)
++TF_EXL3_DEC_VAR(tf_exl3_grouped_dec_1z_ldg_si, blockIdx.z, blockIdx.x, blockIdx.y, true, true)
++#undef TF_EXL3_DEC_VAR
++
+ // Gate and up of one mcg width (4: 2 bits, 6: 3 bits, 8: 4 bits), the softcapped SwiGLU (act_mode 3), 64-member items.
+ template <int K2>
+ __device__ __forceinline__ void prompt_gu_capped(const half* __restrict__ Xg, const half* __restrict__ Xu,
+diff --git a/zig/kernels/cuda/exl3_grouped_dec.cuh b/zig/kernels/cuda/exl3_grouped_dec.cuh
+index d1d7e089e..5590ae024 100644
+--- a/zig/kernels/cuda/exl3_grouped_dec.cuh
++++ b/zig/kernels/cuda/exl3_grouped_dec.cuh
+@@ -62,10 +62,74 @@ __device__ __forceinline__ void warp_tiles_ring(const uint32_t* T, int ntiles, i
+     tf_common::cp_wait<0>();
+ }
+ 
++// warp_tiles_ring's tiles, sums and k order with ld.global.nc.L1::no_allocate.v4 (tf_common::ld_nc) loads: each lane
++// holds the next two k tiles' one 16-byte piece in registers and stashes one into the ring slot before the tile it
++// feeds decodes, so a tile's load latency sits under the previous tile's mma work where the cp.async ring has the
++// copy engine (GB10 measured ldg reads ahead of cp.async, runs/w4/RESULTS.md; the killed 2026-12-05 0118 variant
++// lost in its two-step unpack loop instead). The pieces land in the same ring words as cp16z writes, so decode_lane's
++// w, the mma order and the fp32 sums are warp_tiles_ring's: z is bit-for-bit the cp.async kernel's. Distinct from
++// 0118 (runs/sweep-20261204/patches/0118-*): the any-width kernel and DEC_STAGES ring slots with two tiles in
++// flight, not width-specialized _k4/_k6/_k8 kernels on a two-step STEP buffer.
++template <int CB, int K2, int NT>
++__device__ __forceinline__ void warp_tiles_ring_ldg(const uint32_t* T, int ntiles, int kt0, int nkt, int nt0,
++                                                    const half* (&x0)[1], const half* (&x1)[1], const int (&r0)[1],
++                                                    const int (&r1)[1], int lane, float (&acc)[1][NT][2][4],
++                                                    uint32_t* ring) {
++    constexpr int TW = tile_words<K2>(), LW = lane_words<K2>(), SW = NT * TW, PIECES = SW / 4;
++    static_assert(PIECES <= 32, "the ring widths take one 16-byte piece a lane a k tile");
++    const bool ok0 = r0[0] >= 0, ok1 = r1[0] >= 0;
++    const size_t kstride = (size_t)ntiles * TW;
++    const uint32_t* tb = T + (size_t)kt0 * kstride + (size_t)nt0 * TW;
++    int word, offset;
++    lane_start<K2>(lane, word, offset);
++    auto load = [&](int i) -> uint4 {   // this lane's piece of k tile i, zero past the warp's range
++        if (lane >= PIECES || i >= nkt) return make_uint4(0u, 0u, 0u, 0u);
++        return tf_common::ld_nc(reinterpret_cast<const uint4*>(tb + (size_t)i * kstride) + lane);
++    };
++    uint4 hold[2] = { load(0), load(1) };
++    for (int i = 0; i < nkt; ++i) {
++        uint32_t* st = ring + (i % DEC_STAGES) * SW;
++        if (lane < PIECES) *reinterpret_cast<uint4*>(st + 4 * lane) = hold[0];
++        __syncwarp();   // every lane's piece of tile i landed (and tile i - 1's slot was read before this write)
++        hold[0] = hold[1];
++        hold[1] = load(i + 2);   // tile i + 2's latency sits under tile i's decode
++        const int k = (kt0 + i) * 16;
++        uint32_t a[1][4];
++        a[0][0] = ok0 ? *reinterpret_cast<const uint32_t*>(x0[0] + k) : 0u;
++        a[0][1] = ok1 ? *reinterpret_cast<const uint32_t*>(x1[0] + k) : 0u;
++        a[0][2] = ok0 ? *reinterpret_cast<const uint32_t*>(x0[0] + k + 8) : 0u;
++        a[0][3] = ok1 ? *reinterpret_cast<const uint32_t*>(x1[0] + k + 8) : 0u;
++#pragma unroll
++        for (int j = 0; j < NT; ++j) {
++            uint32_t w[LW];
++#pragma unroll
++            for (int l = 0; l < LW; ++l) w[l] = st[j * TW + (word + l) % TW];
++            uint32_t b0[2], b1[2];
++            decode_lane<K2, CB>(w, lane, b0, b1);
++            mma16816(acc[0][j][0], a[0], b0);
++            mma16816(acc[0][j][1], a[0], b1);
++        }
++    }
++}
++
++// The ring's k tiles on load path LDG: the cp.async ring, or its ldg variant (TF_INKLING2_EXL3_LDG). Same tiles,
++// ring words and sums either way (bit-exact).
++template <int CB, int K2, int NT, bool LDG>
++__device__ __forceinline__ void ring_tiles(const uint32_t* T, int ntiles, int kt0, int nkt, int nt0,
++                                           const half* (&x0)[1], const half* (&x1)[1], const int (&r0)[1],
++                                           const int (&r1)[1], int lane, float (&acc)[1][NT][2][4], uint32_t* ring) {
++    if constexpr (LDG) {
++        warp_tiles_ring_ldg<CB, K2, NT>(T, ntiles, kt0, nkt, nt0, x0, x1, r0, r1, lane, acc, ring);
++    } else {
++        warp_tiles_ring<CB, K2, NT>(T, ntiles, kt0, nkt, nt0, x0, x1, r0, r1, lane, acc, ring);
++    }
++}
++
+ // grouped_body<CB, DEC_NT, DEC_W, LOAD, 1> with the shared sums and the rings in one buffer: the same programs, k order
+ // and fp32 sums, so the same z as tf_exl3_grouped_1 (64 columns a block: grid y n / 64).
+ // SHARED_IN: gate and up share one rotated input per row (x0[r / slots]), eliminating 16x rot_in traffic.
+-template <int CB, int LOAD, bool SHARED_IN = false>
++// LDG: the ring widths' k tiles load with ld.global.nc.L1::no_allocate.v4 (ring_tiles), TF_INKLING2_EXL3_LDG.
++template <int CB, int LOAD, bool SHARED_IN = false, bool LDG = false>
+ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock, int zz) {
+     constexpr int NT = DEC_NT, W = DEC_W, M = 16;
+     if (u >= a.ucount[0]) return;
+@@ -114,13 +178,13 @@ __device__ __forceinline__ void dec_body(const GroupedArgs a, int u, int nblock,
+ 
+     switch (k2) {
+         case 4:
+-            warp_tiles_ring<CB, 4, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
++            ring_tiles<CB, 4, NT, LDG>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
+             break;
+         case 6:
+-            warp_tiles_ring<CB, 6, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
++            ring_tiles<CB, 6, NT, LDG>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
+             break;
+         case 8:
+-            warp_tiles_ring<CB, 8, NT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
++            ring_tiles<CB, 8, NT, LDG>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, sh + warp * RING);
+             break;
+ #define TF_EXL3D_CASE(K2_)                                                                               \
+     case K2_:                                                                                            \
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index a9c1f5589..0de519c5c 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -49,7 +49,8 @@ pub const Layer = struct {
+ 
+ /// A grouped projection kernel on GroupedArgs and the output columns a block covers (grid y: n / cols).
+ /// `pdl`: a dependent launch (cuLaunchKernelEx, programmatic serialization); only for a kernel that waits first.
+-pub const Proj = struct { f: Function, cols: usize, pdl: bool = false, swap: bool = false }; // swap: grid x the column block, y the item
++/// `swz`: the grid order (swzGrid); the kernel's blockIdx mapping must match it (the tf_exl3_grouped_dec_1* variants).
++pub const Proj = struct { f: Function, cols: usize, pdl: bool = false, swz: u8 = 0 };
+ 
+ /// The item plan a call takes: the family's Router, the plan buffer the caller holds, and members an item.
+ pub const Items = struct {
+@@ -309,7 +310,7 @@ pub const Experts = struct {
+         g.add(skip_a);
+         const gx: u32 = @intCast(nx);
+         const gy: u32 = @intCast(w / pg.cols);
+-        try launch_.launch(pg.f, .{ .grid = .{ .x = if (pg.swap) gy else gx, .y = if (pg.swap) gx else gy, .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pg.pdl }, s, &g);
++        try launch_.launch(pg.f, .{ .grid = swzGrid(pg.swz, gx, gy, @intCast(2 * g_sk * mtu)), .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pg.pdl }, s, &g);
+ 
+         var ep: launch_.Args = .{};
+         ep.add(sc.z);
+@@ -351,7 +352,7 @@ pub const Experts = struct {
+         dn.add(skip_a);
+         const dx: u32 = @intCast(nx);
+         const dy: u32 = @intCast(d / pd.cols);
+-        try launch_.launch(pd.f, .{ .grid = .{ .x = if (pd.swap) dy else dx, .y = if (pd.swap) dx else dy, .z = @intCast(d_sk * mtu) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pd.pdl }, s, &dn);
++        try launch_.launch(pd.f, .{ .grid = swzGrid(pd.swz, dx, dy, @intCast(d_sk * mtu)), .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = pd.pdl }, s, &dn);
+ 
+         var cb: launch_.Args = .{};
+         cb.add(sc.z);
+@@ -370,6 +371,17 @@ pub const Experts = struct {
+     }
+ };
+ 
++/// The grid a grouped decode projection launches on (`swz`, TF_INKLING2_EXL3_SWZ; the kernel maps blockIdx back to
++/// (item, block, zz) the same way): 0 the item on x and the 64-column block on y, 1 those swapped (dec_1t), 2 the
++/// block on x, zz on y, item on z (dec_1z). The same work, sums and reduction at every order (bit-exact).
++fn swzGrid(swz: u8, items: u32, blocks: u32, zz: u32) launch_.Dim3 {
++    return switch (swz) {
++        0 => .{ .x = items, .y = blocks, .z = zz },
++        1 => .{ .x = blocks, .y = items, .z = zz },
++        else => .{ .x = blocks, .y = zz, .z = items },
++    };
++}
++
+ test "the plan matches experts.py's for known shapes" {
+     try std.testing.expectEqual(@as(u32, 4), try plan(4096, 2048, true)); // GLM_GATEUP
+     try std.testing.expectEqual(@as(u32, 1), try plan(2048, 4096, false)); // GLM_DOWN
+diff --git a/zig/src/families/inkling2/experts.zig b/zig/src/families/inkling2/experts.zig
+index 23ab2a4f4..709ae1983 100644
+--- a/zig/src/families/inkling2/experts.zig
++++ b/zig/src/families/inkling2/experts.zig
+@@ -33,7 +33,7 @@ const prompt128_tile = 128;
+ const Fast = struct {
+     dec: cuda.Function, // tf_exl3_grouped_dec_1: 64 columns by 16 members, tf_exl3_grouped_1's sums
+     dec_si: cuda.Function, // shared-input gate/up variant (reads x0[r / slots])
+-    dec_swap: bool = false, // TF_INKLING2_EXL3_DEC_SWAP: `dec` is tf_exl3_grouped_dec_1t (grid x the column block)
++    dec_swz: u8 = 0, // TF_INKLING2_EXL3_SWZ (unset: DEC_SWAP's value): the grid, see cuda.exl3_experts.swzGrid
+     tail_core: u32 = 0, // TF_INKLING2_EXL3_TAIL_CORE: bit 1 gate/up, bit 2 down on core's 128-column kernel above 16 rows
+     gu: [3]cuda.Function, // the softcapped gate/up prompt kernels at k2 4, 6, 8 (2, 3, 4 bits)
+     dn: [3]cuda.Function, // the down prompt kernels at k2 4, 6, 8
+@@ -46,10 +46,13 @@ const Fast = struct {
+ 
+     fn resolve(m: cuda.Module) !Fast {
+         const swap = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_DEC_SWAP", false);
++        const swz = try @import("sys").environment.read(u32, "TF_INKLING2_EXL3_SWZ", @intFromBool(swap));
++        if (swz > 2) return error.Inkling2Exl3Swz;
++        const ldg = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_LDG", false);
+         return .{
+-            .dec = try m.function(if (swap) "tf_exl3_grouped_dec_1t" else "tf_exl3_grouped_dec_1"),
+-            .dec_si = try m.function(if (swap) "tf_exl3_grouped_dec_1t_si" else "tf_exl3_grouped_dec_1_si"),
+-            .dec_swap = swap,
++            .dec = try m.function(dec_names[swz][@intFromBool(ldg)][0]),
++            .dec_si = try m.function(dec_names[swz][@intFromBool(ldg)][1]),
++            .dec_swz = @intCast(swz),
+             .tail_core = try @import("sys").environment.read(u32, "TF_INKLING2_EXL3_TAIL_CORE", 0),
+             .gu = .{ try m.function("tf_exl3_prompt_gu_capped_k4"), try m.function("tf_exl3_prompt_gu_capped_k6"), try m.function("tf_exl3_prompt_gu_capped_k8") },
+             .dn = .{ try m.function("tf_exl3_prompt_down_k4"), try m.function("tf_exl3_prompt_down_k6"), try m.function("tf_exl3_prompt_down") },
+@@ -105,6 +108,25 @@ fn promptWidth(k2: u32) ?usize {
+     };
+ }
+ 
++/// tf_exl3_grouped_dec_1's kernels by grid order (0 the item on x, 1 the block on x, 2 the block on x and zz on y),
++/// load path (1: k tiles with ld.global.nc.L1::no_allocate.v4 into the cp.async ring's slots, 0: the cp.async ring)
++/// and the shared-input gate/up variant. Every variant is dec_body's programs, k order and sums: z is bit-for-bit the
++/// default kernel's.
++const dec_names = [3][2][2][:0]const u8{
++    .{
++        .{ "tf_exl3_grouped_dec_1", "tf_exl3_grouped_dec_1_si" },
++        .{ "tf_exl3_grouped_dec_1_ldg", "tf_exl3_grouped_dec_1_ldg_si" },
++    },
++    .{
++        .{ "tf_exl3_grouped_dec_1t", "tf_exl3_grouped_dec_1t_si" },
++        .{ "tf_exl3_grouped_dec_1t_ldg", "tf_exl3_grouped_dec_1t_ldg_si" },
++    },
++    .{
++        .{ "tf_exl3_grouped_dec_1z", "tf_exl3_grouped_dec_1z_si" },
++        .{ "tf_exl3_grouped_dec_1z_ldg", "tf_exl3_grouped_dec_1z_ldg_si" },
++    },
++};
++
+ /// Whether a layer's call of `rows` rows takes the tiled prompt kernels.
+ pub fn promptable(l: ex.Layer, rows: usize) bool {
+     return rows >= prompt_from and l.codebook == .mcg and l.gu_stride == 0 and promptWidth(l.uniform_k2_gu) != null and
+@@ -341,13 +363,13 @@ pub fn runMaybeBf16(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps,
+         if (core & 1 == 0) {
+             const use_si = f.rot_rows != null and l.shared_gu_in;
+             if (use_si) it.rot_rows = f.rot_rows;
+-            it.gu = .{ .f = if (use_si) f.dec_si else f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
++            it.gu = .{ .f = if (use_si) f.dec_si else f.dec, .cols = 64, .pdl = e.pdl, .swz = f.dec_swz };
+             if (l.dims % 64 == 0) {
+                 it.g_sk_override = if (rows >= 2) 1 else if (l.dims % 128 == 0) 2 else 1;
+             }
+         }
+         // one row: core's 128-column kernel measured ahead on 3- and 4-bit downs after a 2-bit gate/up
+-        if (rows > 1 and core & 2 == 0) it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swap = f.dec_swap };
++        if (rows > 1 and core & 2 == 0) it.dn = .{ .f = f.dec, .cols = 64, .pdl = e.pdl, .swz = f.dec_swz };
+     };
+     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, try carve(l, sc, rows, true), 0, it);
+     return false;
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index bb18ae7fd..a7d43bde7 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -230,6 +230,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_PROMPT4_PREEXP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 on sm_89+: pre-expand each 16K global int4 KV chunk once into idle expert scratch before tf_ink2_attn_prompt4_fp8_preexp; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_EXL3_TAIL_CORE", .scope = .inkling2, .kind = .u32, .forms = "0 to 3 (bit 1: grouped prompt calls above 16 rows run gate/up on core's 128-column tf_exl3_grouped_1, bit 2: down; the same z; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_EXL3_DEC_SWAP", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: tf_exl3_grouped_dec_1's grid takes the column block on x and the item on y, the same work and sums a CTA; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_EXL3_LDG", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the grouped decode kernels' k tiles load with ld.global.nc.L1::no_allocate.v4 into the cp.async ring's slots instead of cp.async; the same words, sums and k order (bit-exact); unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_EXL3_SWZ", .scope = .inkling2, .kind = .u32, .forms = "0 to 2 (the grouped decode kernels' grid: 0 the item on x and the column block on y, 1 those swapped, 2 the column block on x, zz on y and the item on z; the same work, sums and reduction a CTA (bit-exact); unset or blank is DEC_SWAP's value)" },
+     .{ .name = "TF_INKLING2_MOE_HALF", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts swap runs whole on the side stream beside the slot combine of the rank's own rows, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_PLAIN_WAIT", .scope = .inkling2, .kind = .u32, .forms = "a whole round count (DSpark plain_guard: plain rounds after a grant of no drafts before the first probe; each failed probe still doubles the wait up to 128; unset or 0 is the depth rule's 8)" },
+     .{ .name = "TF_INKLING2_SHARED_UNLATCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: DSpark shared rounds: a stream granted drafts whose next hold prices to none is recorded as granted none, so plain_guard's probe re-prices it after TF_INKLING2_PLAIN_WAIT rounds instead of the stale grant keeping it plain; unset or blank is 0)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index f26dba122..ff0d7e960 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -138,6 +138,8 @@ const valid = [_]Case{
+     .{ .name = "TF_MINIMAX_RANK", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_RANK", .raw = "1", .n = 1 },
+     .{ .name = "TF_INKLING2_WORLD", .raw = "2", .n = 2 },
++    .{ .name = "TF_INKLING2_EXL3_LDG", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_EXL3_SWZ", .raw = "2", .n = 2 },
+     .{ .name = "TF_MINIMAX_WORLD", .raw = "2", .n = 2 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "0", .n = 0 },
+     .{ .name = "TF_MINIMAX_GRAPHS", .raw = "1", .n = 1 },
+-- 
+2.56.1
+

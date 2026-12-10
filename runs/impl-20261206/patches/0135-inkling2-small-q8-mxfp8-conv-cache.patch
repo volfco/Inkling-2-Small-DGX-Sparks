@@ -1,0 +1,260 @@
+From 938a95bff8c0f6a85ddd0fcaabb394906cd793dc Mon Sep 17 00:00:00 2001
+From: colum <noreply@localhost>
+Date: Sun, 6 Dec 2026 20:00:54 -0800
+Subject: [PATCH] 0135 inkling2: TF_INKLING2_MXFP8_CACHE keeps the first
+ layers' prompt Q8-to-MXFP8 conversions
+
+TF_INKLING2_PREFILL_MXFP8 (0057) converts each prompt layer's Q8 q, r, gate and o into E4M3 codes and 128x4
+swizzled UE8M0 scales in two recycled slots, on the side stream while the layer before runs (Q8Prompt.expand). The
+weights are immutable, so the converted bytes are the same for every pass and every request: the 0098 p32k profile
+records tf_ink2_q8_to_mxfp8 at 1,536 launches and 291.40 ms (2.3% of the window), 189.7 us a launch, which is 8
+passes (32K at 4,096-row passes) x 48 layers x 4 projections. Only the first pass makes new bytes; the other 7
+repeat every layer's.
+
+TF_INKLING2_MXFP8_CACHE=1 (flag, default 0) converts the first TF_INKLING2_MXFP8_CACHE_LAYERS layers' q, r and
+gate once at load (Q8Prompt.fillCache, called beside Q8Prompt.init) into one region a layer and points that layer's
+MXFP8 GEMMs at it (mxfp8At, mxfp8ScaleAt); expand then skips those three projections for covered layers and still
+expands k, v and o, which are not retained. TF_INKLING2_MXFP8_CACHE_LAYERS (u32, unset or 0 is 8) bounds the
+subset and is clamped to the model's layer count; only the flag turns the cache off. It needs
+TF_INKLING2_PREFILL_MXFP8 on sm_120 — with either off, the flag logs and keeps nothing, and a failed fill leaves
+the cache null so every prompt pass converts its slots as today.
+
+Memory: a layer's region is q and gate (n = 3072, k = 4608: 13.50 + 0.42 MiB each) and r (384 x 4608: 1.69 +
+0.05 MiB), 29.6 MiB a rank at the two-rank shard; the default 8 layers is 237 MiB, and the load logs the exact
+figure. It is allocated in Engine.init before admission prices pages, so admission's free-memory reading already
+excludes it: the cost is resident headroom, to be priced in KV tokens by the bench (kill rule).
+
+Bit-expectation: bit-exact. A hit returns the bytes tf_ink2_q8_to_mxfp8 wrote from the same q8 codes, fp32 scales
+and swizzle; the GEMM reads the identical E4M3 codes and UE8M0 exponents, and nothing in the arithmetic or its
+order changes. No stale reuse: the cache is built once per process from the loaded (immutable) q8 weights and is
+indexed by layer, so a layer's retained bytes are only ever read for that layer's own weights; there is no in-place
+weight reload or swap (both the cache and the weights belong to Engine.init), and a layer past the retained count
+always reads its slot.
+
+Bench: fresh 0109 controls on one image and prompt order; cold 32K TTFT flag off against flag on at 8 and at 16/48
+layers, plus x1 round time (the path only runs at 128 prompt rows and up, so decode should not move). Ceiling: at 8
+of 48 layers it removes 3 of every 4 conversions on a covered layer-pass, 8 passes x 8 layers x 3 x 189.7 us =
+36 ms of GPU work of the 291 ms; wall time is less wherever conversions overlapped the exchanges. Kill if the gain
+does not repeat within variation, or if the 237 MiB cuts admitted serving capacity.
+
+---
+ zig/src/families/inkling2/engine.zig  |  14 ++++-
+ zig/src/families/inkling2/forward.zig | 100 ++++++++++++++++++++++++++++++----
+ zig/src/platform/environment.zig      |   2 +
+ zig/src/platform/environment_test.zig |   2 +
+ 4 files changed, 107 insertions(+), 11 deletions(-)
+
+diff --git a/zig/src/families/inkling2/engine.zig b/zig/src/families/inkling2/engine.zig
+index 3965828bf..9ae1af3db 100644
+--- a/zig/src/families/inkling2/engine.zig
++++ b/zig/src/families/inkling2/engine.zig
+@@ -182,7 +182,19 @@ pub const Engine = struct {
+                 std.log.warn("inkling2: bf16 prompt projections on rowdot ({s})", .{@errorName(err)});
+                 break :blk null;
+             };
+-            if (e.w.dense_fp8 and e.m.bf16_gemm != null) e.m.q8_prompt = try fw.Q8Prompt.init(d, e.w.layers);
++            if (e.w.dense_fp8 and e.m.bf16_gemm != null) {
++                e.m.q8_prompt = try fw.Q8Prompt.init(d, e.w.layers);
++                // TF_INKLING2_MXFP8_CACHE: the first layers' prompt q, r and gate converted once, at load
++                if (try env.read(bool, "TF_INKLING2_MXFP8_CACHE", false)) {
++                    const wanted = try env.read(u32, "TF_INKLING2_MXFP8_CACHE_LAYERS", 0);
++                    if (e.m.bf16_gemm.?.mxfp8_on) {
++                        const layers: usize = @intCast(if (wanted == 0) 8 else wanted);
++                        if (e.m.q8_prompt) |*q| q.fillCache(&e.m.ops, stream, e.w.layers, layers) catch |err| {
++                            std.log.warn("inkling2: TF_INKLING2_MXFP8_CACHE keeps no layers ({s}); prompt passes convert their slots", .{@errorName(err)});
++                        };
++                    } else std.log.warn("inkling2: TF_INKLING2_MXFP8_CACHE needs TF_INKLING2_PREFILL_MXFP8 on sm_120; nothing kept", .{});
++                }
++            }
+         } else {
+             for (e.w.layers) |l| for ([_]weights.Linear{ l.attn.q, l.attn.k, l.attn.v, l.attn.r, l.attn.gate, l.attn.o }) |x| try e.m.dense.reserve(stream, x.exl3);
+             try e.m.dense.reserve(stream, e.w.head.exl3); // scratch grown now, so nothing allocates inside a graph capture
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 268c8f14e..d00459f07 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -100,6 +100,25 @@ pub const Q8Prompt = struct {
+     fork: cuda.Event,
+     offs: [6]usize, // byte offsets of q, k, v, r, gate and o in a slot (pack_weights.q8_order)
+     room: [6]usize, // bytes each holds: the widest layer's
++    cache: ?Cache = null, // TF_INKLING2_MXFP8_CACHE: the first layers' conversions, kept
++
++    /// The projections TF_INKLING2_MXFP8_CACHE retains (indices into pack_weights.q8_order): q, r and gate, the ones
++    /// a prompt pass always runs as MXFP8 at 128 rows and up. Layer `l`'s copy sits at `buf.ptr + l * stride + offs[j]`.
++    const mxfp8_cache_kinds = [3]usize{ 0, 3, 4 };
++
++    const Cache = struct {
++        buf: Buf,
++        offs: [3]usize, // byte offsets of q, r and gate in a layer's region
++        stride: usize, // bytes a layer's region takes (the widest layer's codes and scales)
++        layers: usize,
++    };
++
++    /// The bytes a projection's MXFP8 copy takes: E4M3 codes [n, k], then the kernel's 128x4 swizzled UE8M0 scales.
++    fn mxfp8Bytes(w: ops.Q8Linear) usize {
++        const codes = std.mem.alignForward(usize, @as(usize, w.n) * w.k, 256);
++        const scales = std.mem.alignForward(usize, @as(usize, w.n), 128) * std.mem.alignForward(usize, @as(usize, w.k) / 32, 4);
++        return std.mem.alignForward(usize, codes + scales, 256);
++    }
+ 
+     pub fn init(d: *const cuda.Driver, layers: []const weights.Layer) !Q8Prompt {
+         var offs: [6]usize = undefined;
+@@ -128,15 +147,17 @@ pub const Q8Prompt = struct {
+         q.fork.deinit();
+         for (&q.ready) |*e| e.deinit();
+         for (&q.slots) |*b| b.free();
++        if (q.cache) |*c| c.buf.free();
+     }
+ 
+     /// Layer `l`'s projections expanded into slot `slot` on `s` (q/r/gate and optionally o to MXFP8 when enabled).
+-    fn expand(q: *const Q8Prompt, k: *const ops.Kernels, s: cuda.Stream, l: *const weights.Layer, slot: usize, mxfp8_qg: bool, mxfp8_o: bool) !void {
++    fn expand(q: *const Q8Prompt, k: *const ops.Kernels, s: cuda.Stream, l: *const weights.Layer, layer: usize, slot: usize, mxfp8_qg: bool, mxfp8_o: bool) !void {
+         inline for (weights.q8_order, 0..) |name, i| {
+             const w = @field(l.attn, name).q8;
+             const dst = q.slots[slot].ptr + q.offs[i];
+             if ((mxfp8_qg and (i == 0 or i == 3 or i == 4)) or (mxfp8_o and i == 5)) {
+-                try ops.q8ToMxfp8(k, s, w, dst, dst + std.mem.alignForward(usize, @as(usize, w.n) * w.k, 256));
++                if (q.cachedAt(layer, i) == null) // TF_INKLING2_MXFP8_CACHE keeps a retained layer converted
++                    try ops.q8ToMxfp8(k, s, w, dst, dst + std.mem.alignForward(usize, @as(usize, w.n) * w.k, 256));
+             } else {
+                 std.debug.assert(@as(usize, w.n) * w.k * 2 <= q.room[i]);
+                 try ops.q8Expand(k, s, w, dst);
+@@ -149,11 +170,70 @@ pub const Q8Prompt = struct {
+         return q.slots[slot].ptr + q.offs[i];
+     }
+ 
+-    fn scaleAt(q: *const Q8Prompt, slot: usize, i: usize, w: ops.Q8Linear) u64 {
+-        return q.slots[slot].ptr + q.offs[i] + std.mem.alignForward(usize, @as(usize, w.n) * w.k, 256);
++    /// Where layer `layer`'s projection `i` sits for an MXFP8 GEMM: its retained copy, else its slot.
++    fn mxfp8At(q: *const Q8Prompt, layer: usize, slot: usize, i: usize) u64 {
++        return q.cachedAt(layer, i) orelse q.slots[slot].ptr + q.offs[i];
++    }
++
++    fn mxfp8ScaleAt(q: *const Q8Prompt, layer: usize, slot: usize, i: usize, w: ops.Q8Linear) u64 {
++        const codes = q.mxfp8At(layer, slot, i);
++        return codes + std.mem.alignForward(usize, @as(usize, w.n) * w.k, 256);
++    }
++
++    /// The retained copy's address when the cache holds layer `layer`'s projection `i`, else null. Only q, r and gate
++    /// are retained, and only under the layers the cache covers: a layer's MXFP8 bytes are never read for another.
++    fn cachedAt(q: *const Q8Prompt, layer: usize, i: usize) ?u64 {
++        const c = q.cache orelse return null;
++        if (layer >= c.layers) return null;
++        inline for (mxfp8_cache_kinds, 0..) |kind, j| if (i == kind) return c.buf.ptr + layer * c.stride + c.offs[j];
++        return null;
++    }
++
++    /// Keep the first `want` layers' q, r and gate converted (TF_INKLING2_MXFP8_CACHE): one conversion at load, read
++    /// by every prompt pass in place of the slot's, which `expand` then leaves be. On error the slots stay in charge.
++    pub fn fillCache(q: *Q8Prompt, k: *const ops.Kernels, s: cuda.Stream, layers: []const weights.Layer, want: usize) !void {
++        const n = @min(want, layers.len);
++        if (n == 0) return;
++        var c = Cache{ .buf = undefined, .offs = @splat(0), .stride = 0, .layers = n };
++        var room: [3]usize = @splat(0);
++        for (layers[0..n]) |*l| inline for (mxfp8_cache_kinds, 0..) |kind, j| {
++            room[j] = @max(room[j], mxfp8Bytes(@field(l.attn, weights.q8_order[kind]).q8));
++        };
++        for (&c.offs, room) |*o, r| {
++            o.* = c.stride;
++            c.stride += r;
++        }
++        c.buf = try Buf.alloc(q.slots[0].d, c.stride * n);
++        errdefer {
++            var b = c.buf;
++            b.free();
++        }
++        for (layers[0..n], 0..) |*l, layer| inline for (mxfp8_cache_kinds, 0..) |kind, j| {
++            const w = @field(l.attn, weights.q8_order[kind]).q8;
++            const dst = c.buf.ptr + layer * c.stride + c.offs[j];
++            try ops.q8ToMxfp8(k, s, w, dst, dst + std.mem.alignForward(usize, @as(usize, w.n) * w.k, 256));
++        };
++        try s.synchronize();
++        std.log.info("inkling2: TF_INKLING2_MXFP8_CACHE=1: {d} layers' prompt q, r and gate kept converted ({d} MiB a rank; " ++
++            "each pass reads them instead of converting its slot)", .{ n, c.buf.len >> 20 });
++        q.cache = c;
+     }
+ };
+ 
++test "forward: a kept MXFP8 conversion is read for its own layer alone" {
++    var q: Q8Prompt = undefined;
++    q.slots = .{ .{ .d = undefined, .ptr = 0x1000, .len = 0 }, .{ .d = undefined, .ptr = 0x2000, .len = 0 } };
++    q.offs = .{ 0, 100, 200, 300, 400, 500 };
++    q.room = @splat(0);
++    q.cache = Q8Prompt.Cache{ .buf = .{ .d = undefined, .ptr = 0x10000, .len = 0 }, .offs = .{ 0, 64, 128 }, .stride = 192, .layers = 2 };
++    const w: ops.Q8Linear = .{ .codes = 0, .scale = 0, .n = 2, .k = 16384 };
++    try std.testing.expectEqual(@as(u64, 0x10000), q.mxfp8At(0, 1, 0)); // layer 0's q: its kept copy, not the slot
++    try std.testing.expectEqual(@as(u64, 0x10000 + 192 + 64), q.mxfp8At(1, 0, 3)); // layer 1's r
++    try std.testing.expectEqual(@as(u64, 0x2000), q.mxfp8At(2, 1, 0)); // past the kept layers: the slot
++    try std.testing.expectEqual(@as(u64, 0x1000 + 100), q.mxfp8At(0, 0, 1)); // k is not kept
++    try std.testing.expectEqual(@as(u64, 0x2000 + 300 + 32768), q.mxfp8ScaleAt(2, 1, 3, w)); // the slot's scales
++}
++
+ /// The kernels a forward launches: dense and grouped EXL3 or ModelOpt, the family's attention and glue.
+ pub const Modules = struct {
+     dense: cuda.exl3.Dense,
+@@ -1241,7 +1321,7 @@ pub const Forward = struct {
+         const qp: ?*const Q8Prompt = if (!f.decode and n >= 16 and f.m.bf16_gemm != null and f.w.dense_fp8) if (f.m.q8_prompt) |*q| q else null else null;
+         const mxfp8_qg = qp != null and n >= 128 and f.m.bf16_gemm.?.mxfp8_on;
+         const mxfp8_o = mxfp8_qg and f.canRoceAr(n);
+-        if (qp) |q| try q.expand(k, s, &f.w.layers[0], 0, mxfp8_qg, mxfp8_o);
++        if (qp) |q| try q.expand(k, s, &f.w.layers[0], 0, 0, mxfp8_qg, mxfp8_o);
+         for (f.w.layers, 0..) |*l, i| {
+             if (qp) |q| {
+                 if (i > 0) try s.wait(q.ready[i % 2]); // layer i's expansion, made while layer i - 1 ran
+@@ -1249,7 +1329,7 @@ pub const Forward = struct {
+                     // the other slot after layer i - 1's GEMMs (queued on s before this fork) read it
+                     try q.fork.record(s);
+                     try f.m.side.stream.wait(q.fork);
+-                    try q.expand(k, f.m.side.stream, &f.w.layers[i + 1], (i + 1) % 2, mxfp8_qg, mxfp8_o);
++                    try q.expand(k, f.m.side.stream, &f.w.layers[i + 1], i + 1, (i + 1) % 2, mxfp8_qg, mxfp8_o);
+                     try q.ready[(i + 1) % 2].record(f.m.side.stream);
+                 }
+             }
+@@ -1300,9 +1380,9 @@ pub const Forward = struct {
+                 const wq = a.q.q8;
+                 const wr = a.r.q8;
+                 const wg = a.gate.q8;
+-                try g.runMxfp8(s, n, wq.n, wq.k, xb.q, xb.s, qp.?.at(i % 2, 0), qp.?.scaleAt(i % 2, 0, wq), b.q);
+-                try g.runMxfp8(s, n, wr.n, wr.k, xb.q, xb.s, qp.?.at(i % 2, 3), qp.?.scaleAt(i % 2, 3, wr), b.r);
+-                try g.runMxfp8(s, n, wg.n, wg.k, xb.q, xb.s, qp.?.at(i % 2, 4), qp.?.scaleAt(i % 2, 4, wg), b.gate);
++                try g.runMxfp8(s, n, wq.n, wq.k, xb.q, xb.s, qp.?.mxfp8At(i, i % 2, 0), qp.?.mxfp8ScaleAt(i, i % 2, 0, wq), b.q);
++                try g.runMxfp8(s, n, wr.n, wr.k, xb.q, xb.s, qp.?.mxfp8At(i, i % 2, 3), qp.?.mxfp8ScaleAt(i, i % 2, 3, wr), b.r);
++                try g.runMxfp8(s, n, wg.n, wg.k, xb.q, xb.s, qp.?.mxfp8At(i, i % 2, 4), qp.?.mxfp8ScaleAt(i, i % 2, 4, wg), b.gate);
+             } else {
+                 try f.dense8(a.q, if (a.fp8) |q| q.q else null, exAt(qp, i, 0), xq, n, b.q, .bf16);
+                 try f.dense8(a.gate, if (a.fp8) |q| q.gate else null, exAt(qp, i, 4), xq, n, b.gate, .bf16);
+@@ -1367,7 +1447,7 @@ pub const Forward = struct {
+                 const g = &f.m.bf16_gemm.?;
+                 const wo = a.o.q8;
+                 const ob = try g.quantizeX(k, s, b.att, n, wo.k);
+-                try g.runMxfp8(s, n, wo.n, wo.k, ob.q, ob.s, qp.?.at(i % 2, 5), qp.?.scaleAt(i % 2, 5, wo), b.ao);
++                try g.runMxfp8(s, n, wo.n, wo.k, ob.q, ob.s, qp.?.mxfp8At(i, i % 2, 5), qp.?.mxfp8ScaleAt(i, i % 2, 5, wo), b.ao);
+             } else if (ar_bf16) {
+                 try f.dense8(a.o, if (a.fp8) |q| q.o else null, exAt(qp, i, 5), b.att, n, b.ao, .bf16);
+             } else {
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index bb18ae7fd..ad165315b 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -249,6 +249,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_MIX_PRE_V", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: wide mixes at C = 4608 and nq 1 or 3 take vectorized multi-query tf_ink2_mix_rows_pre_v1/v3; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROUTER_GEMM", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: prompt routers with >= 32 rows use cuBLASLt BF16->F32 GEMM + tf_ink2_topk_sig; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_PREFILL_MXFP8", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 from sm_120: hardware Blackwell MXFP8 VEC32_UE8M0 cuBLASLt GEMMs for prompt q, gate and o at >= 128 rows; unset or blank is 1)" },
++    .{ .name = "TF_INKLING2_MXFP8_CACHE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1 with TF_INKLING2_PREFILL_MXFP8 on sm_120: the first layers' prompt q, r and gate stay converted to MXFP8 codes and swizzled scales, read by every pass in place of its slot conversion; the same bits; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_MXFP8_CACHE_LAYERS", .scope = .inkling2, .kind = .u32, .forms = "a whole layer count from 0 to 4294967295 clamped to the model's layers (TF_INKLING2_MXFP8_CACHE's retained layers, about 30 MiB a rank each; unset or 0 is 8; only the flag turns it off)" },
+     .{ .name = "TF_INKLING2_MOE_PIPE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: at two ranks a prompt call's experts exchange runs in row chunks beside their slot combines, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROW_REDUCE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: a prompt call's ordered TP reduce gives each rank whole rows, no column split or join, the same bits; unset or blank is 1)" },
+     .{ .name = "TF_INKLING2_ROCE_AR_BF16", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: one-round BF16 RoCE all-reduce for o_proj and MoE down when the BF16 payload fits the RoCE buffer, outputting BF16 directly from o_proj; unset or blank is 1)" },
+diff --git a/zig/src/platform/environment_test.zig b/zig/src/platform/environment_test.zig
+index f26dba122..1e186ef4f 100644
+--- a/zig/src/platform/environment_test.zig
++++ b/zig/src/platform/environment_test.zig
+@@ -148,6 +148,8 @@ const valid = [_]Case{
+     .{ .name = "TF_ROCE_HCA", .raw = "rocep1s0f0,rocep1s0f1", .n = 2 },
+     .{ .name = "TF_ROCE_HCA", .raw = "=mlx5_0:1", .n = 1 },
+     .{ .name = "TF_DRAMA_PREFILL_ROWS", .raw = " 128 ", .n = 128 },
++    .{ .name = "TF_INKLING2_MXFP8_CACHE", .raw = "1", .n = 1 },
++    .{ .name = "TF_INKLING2_MXFP8_CACHE_LAYERS", .raw = "8", .n = 8 },
+     .{ .name = "TF_DRAMA_REFERENCE_CACHE", .raw = "0", .n = 0 },
+     .{ .name = "TF_FLASHNEXT_GROUPED_ROWS", .raw = "0", .n = 0 },
+     .{ .name = "TF_FLASHNEXT_GROUPED_ROWS", .raw = "32", .n = 32 },

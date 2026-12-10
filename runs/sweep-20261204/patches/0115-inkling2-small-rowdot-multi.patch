@@ -1,0 +1,163 @@
+From 52b30b6b14e07f65b6245afa7a0c11b5cffba939 Mon Sep 17 00:00:00 2001
+From: work <work@local>
+Date: Fri, 4 Dec 2026 12:50:03 -0800
+Subject: [PATCH] 0105 inkling2: one launch for the per-layer sink/k/v rowdots
+
+---
+ zig/kernels/cuda/inkling2/ops.cu      | 32 ++++++++++++++++++++++
+ zig/src/families/inkling2/forward.zig | 24 ++++++++++++++---
+ zig/src/families/inkling2/ops.zig     | 39 +++++++++++++++++++++++++++
+ 3 files changed, 91 insertions(+), 4 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index 7387307..67211a3 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -429,6 +429,38 @@ __device__ __forceinline__ void rowdotRows(const uint16_t* x, const uint16_t* __
+ TF_INK2_ROWDOT_ROWS(8)
+ TF_INK2_ROWDOT_ROWS(16)
+ 
++// Several tf_ink2_rowdot calls over the same rows and C in one grid (the per-layer sink and dynamic k/v
++// projections): a block-uniform segment pick from `start`, then tf_ink2_rowdot's body for its own blocks
++// (same warps, sums and bits). Grid (start[n], rows). No sigmoid: the call sites pass act 0.
++constexpr int kRowdotSet = 3;
++struct RowdotSet {
++    const uint16_t* x[kRowdotSet];
++    const uint16_t* W[kRowdotSet];
++    void* out[kRowdotSet];
++    int J[kRowdotSet], out_bf16[kRowdotSet], start[kRowdotSet + 1];
++    int n, C;
++};
++extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_multi(const RowdotSet a) {
++    tf_pdl::enter();
++    const int b = blockIdx.x;
++    int m = 0;
++#pragma unroll
++    for (int i = 1; i < kRowdotSet; ++i) if (i < a.n && b >= a.start[i]) m = i;
++    const int lane = threadIdx.x & 31, j = (b - a.start[m]) * 8 + (threadIdx.x >> 5);
++    if (j >= a.J[m]) return;
++    const size_t row = blockIdx.y;
++    const uint16_t* xr = a.x[m] + row * a.C;
++    const uint16_t* wr = a.W[m] + static_cast<size_t>(j) * a.C;
++    float s = 0.0f;
++    for (int c = lane; c < a.C; c += 32) s += bf(xr[c]) * bf(wr[c]);
++    s = warpSum(s);
++    if (lane != 0) return;
++    if (a.out_bf16[m])
++        static_cast<uint16_t*>(a.out[m])[row * a.J[m] + j] = tobf(s);
++    else
++        static_cast<float*>(a.out[m])[row * a.J[m] + j] = s;
++}
++
+ // TF_INKLING2_ATTN_FP8 (lossy, opt-in): a bf16 [n][C] weight as e4m3 codes [n][C] and an fp32 scale a row (amax / 448).
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_fp8_rows(const uint16_t* __restrict__ W,
+                                                                   uint8_t* __restrict__ codes,
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index f4b971a..073931e 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -1297,10 +1297,26 @@ pub const Forward = struct {
+                 try f.proj(ss, &sd.dense, a.k, null, exAt(qp, i, 1), xk, n, b.kf, .f32);
+                 try f.proj(ss, &sd.dense, a.v, null, exAt(qp, i, 2), xv, n, b.vf, .f32);
+             }
+-            try ops.rowdot(k, ss, xq, a.sink, b.sink, n, f.shape.heads, h, true, false);
+-            if (global) {
+-                try ops.rowdot(k, ss, xk, a.k_proj, b.dk, n, f.shape.kv * c.conv, h, false, false);
+-                try ops.rowdot(k, ss, xv, a.v_proj, b.dv, n, f.shape.kv * c.conv, h, false, false);
++            // one launch for the sink (and the dynamic k/v projections on global layers) at decode-row counts: the
++            // same tf_ink2_rowdot bits per call; 32+ rows keep rowdot's tiles dispatch
++            if (n < 32) {
++                var calls: [3]ops.RowdotCall = undefined;
++                var nc: usize = 0;
++                calls[nc] = .{ .x = xq, .w = a.sink, .out = b.sink, .j = f.shape.heads, .out_bf16 = true };
++                nc += 1;
++                if (global) {
++                    calls[nc] = .{ .x = xk, .w = a.k_proj, .out = b.dk, .j = f.shape.kv * c.conv, .out_bf16 = false };
++                    nc += 1;
++                    calls[nc] = .{ .x = xv, .w = a.v_proj, .out = b.dv, .j = f.shape.kv * c.conv, .out_bf16 = false };
++                    nc += 1;
++                }
++                try ops.rowdotMulti(k, ss, calls[0..nc], n, h);
++            } else {
++                try ops.rowdot(k, ss, xq, a.sink, b.sink, n, f.shape.heads, h, true, false);
++                if (global) {
++                    try ops.rowdot(k, ss, xk, a.k_proj, b.dk, n, f.shape.kv * c.conv, h, false, false);
++                    try ops.rowdot(k, ss, xv, a.v_proj, b.dv, n, f.shape.kv * c.conv, h, false, false);
++                }
+             }
+             try sd.join.record(ss);
+             if (merged) {
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 36951a1..a7601af 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -44,6 +44,21 @@ pub const Q8Set = extern struct {
+ /// One call of q8dotSet: its rows' input, weight and output.
+ pub const Q8Call = struct { x: u64, w: Q8Linear, out: u64, out_bf16: bool };
+ 
++/// ops.cu's RowdotSet, field for field: up to 3 tf_ink2_rowdot calls over the same rows and C in one grid.
++pub const RowdotSet = extern struct {
++    x: [3]u64 = @splat(0),
++    w: [3]u64 = @splat(0),
++    out: [3]u64 = @splat(0),
++    j: [3]i32 = @splat(0),
++    out_bf16: [3]i32 = @splat(0),
++    start: [4]i32 = @splat(0),
++    n: i32 = 0,
++    c: i32 = 0,
++};
++
++/// One call of rowdotMulti: its rows' input, weight and output.
++pub const RowdotCall = struct { x: u64, w: u64, out: u64, j: usize, out_bf16: bool };
++
+ /// ops.cu's ConvArgs, field for field.
+ pub const ConvArgs = extern struct {
+     x: u64,
+@@ -91,6 +106,7 @@ pub const Kernels = struct {
+     mix_rows_pre: cuda.Function, // tf_ink2_mix_rows_pre: tf_ink2_mix_rows with completed blocks' rr and scores read
+     pre_on: bool, // TF_INKLING2_MIX_PRE: wide mixes take precomputed block scores (forward.zig MixPlan)
+     rowdot: cuda.Function,
++    rowdot_multi: cuda.Function, // tf_ink2_rowdot_multi: several rowdot calls over the same rows and C in one grid
+     rowdot_rows: [2]cuda.Function, // tf_ink2_rowdot_r8, _r16: tf_ink2_rowdot's bits, each weight read once for the rows
+     rowdot8: [4]cuda.Function, // tf_ink2_rowdot8_r1, _r4, _r8, _r16: TF_INKLING2_ATTN_FP8's e4m3 rows
+     fp8_rows: cuda.Function,
+@@ -164,6 +180,7 @@ pub const Kernels = struct {
+             .mix_rows_pre_v = if (try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE_V", true)) .{ try mod.function("tf_ink2_mix_rows_pre_v1"), try mod.function("tf_ink2_mix_rows_pre_v3") } else null,
+             .pre_on = try @import("sys").environment.read(bool, "TF_INKLING2_MIX_PRE", true),
+             .rowdot = try mod.function("tf_ink2_rowdot"),
++            .rowdot_multi = try mod.function("tf_ink2_rowdot_multi"),
+             .rowdot_rows = .{ try mod.function("tf_ink2_rowdot_r8"), try mod.function("tf_ink2_rowdot_r16") },
+             .rowdot8 = .{ try mod.function("tf_ink2_rowdot8_r1"), try mod.function("tf_ink2_rowdot8_r4"), try mod.function("tf_ink2_rowdot8_r8"), try mod.function("tf_ink2_rowdot8_r16") },
+             .fp8_rows = try mod.function("tf_ink2_fp8_rows"),
+@@ -334,6 +351,28 @@ pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows:
+     try goDep(k, k.rowdot, s, .{ .x = @intCast(rows), .y = @intCast((j + 7) / 8) }, 256, &a);
+ }
+ 
++/// One launch for up to 3 rowdot calls over the same rows and C (a layer's sink and dynamic k/v projections): each
++/// call's tf_ink2_rowdot bits, one grid. No sigmoid side (the call sites pass act 0). Only for the rows the plain
++/// tf_ink2_rowdot serves (< 32); above that the callers keep rowdot's tiles/tiles2 dispatch.
++pub fn rowdotMulti(k: *const Kernels, s: cuda.Stream, calls: []const RowdotCall, rows: usize, c: usize) !void {
++    if (calls.len == 0 or calls.len > 3) return error.Inkling2RowdotSet;
++    var m: RowdotSet = .{ .n = @intCast(calls.len), .c = @intCast(c) };
++    var blocks: u32 = 0;
++    for (calls, 0..) |call, i| {
++        m.x[i] = call.x;
++        m.w[i] = call.w;
++        m.out[i] = call.out;
++        m.j[i] = @intCast(call.j);
++        m.out_bf16[i] = @intFromBool(call.out_bf16);
++        m.start[i] = @intCast(blocks);
++        blocks += @intCast((call.j + 7) / 8);
++    }
++    m.start[calls.len] = @intCast(blocks);
++    var a: cuda.Args = .{};
++    a.add(m);
++    try goDep(k, k.rowdot_multi, s, .{ .x = blocks, .y = @intCast(rows) }, 256, &a);
++}
++
+ /// An e4m3 copy of a bf16 [n, k] weight: codes [n, k] and an fp32 scale a row (TF_INKLING2_ATTN_FP8).
+ pub const Fp8Linear = struct { codes: u64, scale: u64, n: u32, k: u32 };
+ 
+-- 
+2.56.1
+

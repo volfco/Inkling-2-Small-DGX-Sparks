@@ -1,0 +1,188 @@
+From 7d1c5ef53908703b14fc1472e5536c1da792e825 Mon Sep 17 00:00:00 2001
+From: colum <git@volf.co>
+Date: Sun, 6 Dec 2026 18:01:43 -0800
+Subject: [PATCH] 0122 inkling2: TF_INKLING2_L2_PREFETCH_BYTES caps each
+ prefetch launch's bytes and TF_INKLING2_L2_STAGE_O_AT issues the o stage
+ after attention
+
+The adopted L2 staging and prefetch (TF_INKLING2_L2_STAGE + TF_INKLING2_L2_PREFETCH) runs 188
+tf_ink2_l2_prefetch launches a round (~7 ms a round, side stream) and slows the latency-bound kernels
+beside it 1.2-3.3x (attn_db4, rel_table, prep_conv4, merge4, the RoCE all-reduces, conv): about +6 ms of
+mostly overlapped kernel time against the ~4.9 ms of q8 and router gains (the 2026-12-04 flags-on
+profile). The kernel is grid-stride (16 KiB a thread looping over the full `bytes`), so the existing
+TF_INKLING2_L2_PREFETCH_MAX_BLOCKS (0104) only narrows the launch width: the 2026-12-05 re-profile of
+production at cap 2 showed attention does not come back (48.0 -> 82.8 us a layer; 7.9 ms a round before
+the cap, 8.4 after). Pace-or-place needs a knob that moves less memory, and a placement knob for the one
+prefetch issued before attention.
+
+TF_INKLING2_L2_PREFETCH_BYTES=N (u32, unset or 0 = today's full bytes) caps every tf_ink2_l2_prefetch
+launch at N bytes, applied uniformly in ops.zig l2Prefetch (the o codes, the o scales, the router rows
+and the next layer's q codes); the grid is sized for the bytes the launch does move, and N under 16
+prefetches nothing. Bytes dropped are bytes no longer contending with attention, the all-reduces and
+conv.
+
+TF_INKLING2_L2_STAGE_O_AT=1 (flag, default 0 = today's placement) issues L2_STAGE's o stage after
+attention, just before the o projection reads the codes, instead of beside prep and attention. The o
+stage is the only prefetch issued before attention, and the 2026-12-05 segment split
+(runs/review-20261205/NEXT.md) attributes the attention window's +34.8 us a layer to the 63.8 us of
+o-codes prefetch running inside it; after attention the window gets its time back and the codes land
+beside the projection they warm. The router stage and the q prefetch keep their issue points. The stage
+moves only its issue point: the same fork/wait pattern on the side stream, the same two launches, the
+same guard (not on the last layer: the next layer's join brings every fork back to the main stream).
+
+Both flags are independent of each other and of MAX_BLOCKS, so a bench can attribute bytes pacing
+(BYTES) and placement (O_AT) separately.
+
+Bit-expectation: bit-exact. tf_ink2_l2_prefetch reads only (cp.async.bulk.prefetch.L2; an empty write
+set) and no other kernel changes, so bytes, grid and issue point change timing alone. With both flags
+unset the launches, their bytes, grids and order are exactly today's.
+---
+ zig/src/families/inkling2/forward.zig | 34 +++++++++++++++++----------
+ zig/src/families/inkling2/ops.zig     | 27 +++++++++++++++++----
+ zig/src/platform/environment.zig      |  2 ++
+ 3 files changed, 47 insertions(+), 16 deletions(-)
+
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+index 268c8f14e..8c167a6b3 100644
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -210,10 +210,13 @@ pub const Modules = struct {
+ ///   stream after each layer's experts (beside the experts' exchange, the conv and the next mix), at most half the L2.
+ /// - TF_INKLING2_L2_STAGE (default 0): decode calls stage each layer's 8-bit o (beside prep and attention) and its
+ ///   router (beside the exchange, conv and mlp mix) into L2 from the side stream: hints only, the same bits.
++/// - TF_INKLING2_L2_STAGE_O_AT (default 0): 1 issues the o stage after attention, just before the o projection reads
++///   the codes, instead of beside prep and attention (the attention window gets its time back; the same bits).
+ pub const Launches = struct {
+     pdl: bool = false,
+     l2_prefetch: usize = 0, // bytes a layer's q prefetch takes at most (0: off)
+     l2_stage: bool = false, // TF_INKLING2_L2_STAGE: decode calls stage o and the router into L2 from the side stream
++    stage_o_at: bool = false, // TF_INKLING2_L2_STAGE_O_AT: the o stage issues after attention, before the o projection
+     l2: usize = 0, // the device's L2 bytes
+     persisting_l2: usize = 0, // its most L2 set-aside for persisting lines (logged; the prefetch sets none aside)
+ 
+@@ -235,6 +238,7 @@ pub const Launches = struct {
+             .pdl = sm90 and try env.read(bool, "TF_INKLING2_PDL", true),
+             .l2_prefetch = if (pf) l2 / 2 else 0,
+             .l2_stage = sm90 and try env.read(bool, "TF_INKLING2_L2_STAGE", false),
++            .stage_o_at = try env.read(bool, "TF_INKLING2_L2_STAGE_O_AT", false),
+             .l2 = l2,
+             .persisting_l2 = attr(d, dev, .max_persisting_l2_cache_size),
+         };
+@@ -1150,6 +1154,18 @@ pub const Forward = struct {
+         try cuda.launch.launch(f.m.mtp.tap, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = 256 } }, f.stream, &a);
+     }
+ 
++    /// TF_INKLING2_L2_STAGE's o stage (hints only; o runs ~1.9x faster from L2 on GB10, tools/l2_gate): this layer's
++    /// 8-bit o codes and scale into L2 from the side stream. TF_INKLING2_L2_STAGE_O_AT picks the issue point: 0 beside
++    /// prep and attention (default), 1 after attention, just before the o projection reads them.
++    fn stageO(f: Forward, k: *const ops.Kernels, o: weights.Linear) !void {
++        const q = switch (o) { .q8 => |v| v, else => return };
++        const sd = &f.m.side;
++        try sd.fork.record(f.stream);
++        try sd.stream.wait(sd.fork);
++        try ops.l2Prefetch(k, sd.stream, q.codes, @as(usize, q.n) * q.k);
++        try ops.l2Prefetch(k, sd.stream, q.scale, @as(usize, q.n) * (q.k / ops.q8_group) * 4);
++    }
++
+     /// Each item's ids at its stream's next positions through every layer; the rows' logits land in b.logits (the
+     /// last row's alone at row 0 for last_logits).
+     pub fn run(f: Forward, st: *State, items: []const Item) !void {
+@@ -1308,18 +1324,9 @@ pub const Forward = struct {
+                 try f.dense8(a.gate, if (a.fp8) |q| q.gate else null, exAt(qp, i, 4), xq, n, b.gate, .bf16);
+             }
+             try s.wait(sd.join);
+-            // TF_INKLING2_L2_STAGE: decode calls stage this layer's 8-bit o into L2 from the side stream beside prep and
+-            // attention, which move little memory (o runs ~1.9x faster from L2 on GB10, tools/l2_gate). Hints only. Not
+-            // on the last layer: the next layer's side-stream join brings every fork back to the main stream.
+-            if (f.decode and f.m.launches.l2_stage and i + 1 < f.w.layers.len) switch (a.o) {
+-                .q8 => |q| {
+-                    try sd.fork.record(s);
+-                    try sd.stream.wait(sd.fork);
+-                    try ops.l2Prefetch(k, sd.stream, q.codes, @as(usize, q.n) * q.k);
+-                    try ops.l2Prefetch(k, sd.stream, q.scale, @as(usize, q.n) * (q.k / ops.q8_group) * 4);
+-                },
+-                else => {},
+-            };
++            // TF_INKLING2_L2_STAGE: the o stage beside prep and attention, which move little memory. Not on the last
++            // layer: the next layer's side-stream join brings every fork back to the main stream.
++            if (f.decode and f.m.launches.l2_stage and !f.m.launches.stage_o_at and i + 1 < f.w.layers.len) try f.stageO(k, a.o);
+             const cv = st.conv[i];
+             const hs = f.hist;
+             var lay_i = f.shape.layer(c, i);
+@@ -1362,6 +1369,9 @@ pub const Forward = struct {
+                     try kernels.attendWithSlab(&f.m.attn, s, sr, lay_i, p.stride, b.parts.slots, b.qo + r0 * hh * hd * 2, st.cache(i), b.tab + r0 * hh * kernels.extent * 2, b.parts.o, b.parts.ml, b.sink + r0 * hh * 2, b.gate + r0 * hh * hd * 2, b.att + r0 * hh * hd * 2, null, preexp_slab);
+                 }
+             }
++            // TF_INKLING2_L2_STAGE_O_AT=1: the o stage after attention, just before the o projection reads the codes
++            // (the attention window gets its time back; the codes land beside the projection they warm).
++            if (f.decode and f.m.launches.l2_stage and f.m.launches.stage_o_at and i + 1 < f.w.layers.len) try f.stageO(k, a.o);
+             const ar_bf16 = f.canRoceAr(n);
+             if (mxfp8_o and ar_bf16) {
+                 const g = &f.m.bf16_gemm.?;
+diff --git a/zig/src/families/inkling2/ops.zig b/zig/src/families/inkling2/ops.zig
+index 37692a72f..e7eb18ab1 100644
+--- a/zig/src/families/inkling2/ops.zig
++++ b/zig/src/families/inkling2/ops.zig
+@@ -569,6 +569,7 @@ pub fn rewind(k: *const Kernels, s: cuda.Stream, sites: u64, n_sites: usize, wid
+ }
+ 
+ var l2_prefetch_max_blocks_cache: ?usize = null;
++var l2_prefetch_bytes_cache: ?usize = null;
+ 
+ /// TF_INKLING2_L2_PREFETCH_MAX_BLOCKS, read once per process: unset or 0 is 8, 1..64 is that many, more clamps to 64;
+ /// hints only, no numeric change. An unparseable value falls back to 8.
+@@ -585,16 +586,34 @@ fn l2PrefetchMaxBlocks() usize {
+     return v;
+ }
+ 
++/// TF_INKLING2_L2_PREFETCH_BYTES, read once per process: unset or 0 prefetches each weight's full bytes, N caps every
++/// launch at N bytes (tf_ink2_l2_prefetch is grid-stride over the full `bytes`, so this is the knob that actually drops
++/// prefetch traffic; hints only, no numeric change). An unparseable value falls back to 0 (no cap).
++fn l2PrefetchBytesCap() usize {
++    if (l2_prefetch_bytes_cache) |v| return v;
++    const v = blk: {
++        const s = std.c.getenv("TF_INKLING2_L2_PREFETCH_BYTES") orelse break :blk @as(usize, 0);
++        const t = std.mem.trim(u8, std.mem.span(s), " \t\r\n");
++        if (t.len == 0) break :blk @as(usize, 0);
++        break :blk std.fmt.parseInt(usize, t, 10) catch 0;
++    };
++    l2_prefetch_bytes_cache = v;
++    return v;
++}
++
+ /// `bytes` of a static weight at `ptr` into L2 (tf_ink2_l2_prefetch, TF_INKLING2_L2_PREFETCH): a plain launch of 16 KiB
+ /// bulk prefetches a thread, `bytes` rounded down to 16 (hints: no kernel's bits change). The grid is capped by
+-/// TF_INKLING2_L2_PREFETCH_MAX_BLOCKS (unset or 0 is 8).
++/// TF_INKLING2_L2_PREFETCH_MAX_BLOCKS (unset or 0 is 8) and each launch moves at most TF_INKLING2_L2_PREFETCH_BYTES
++/// bytes (unset or 0: the full weight).
+ pub fn l2Prefetch(k: *const Kernels, s: cuda.Stream, ptr: u64, bytes: usize) !void {
+-    if (bytes < 16 or ptr % 16 != 0) return;
++    const cap = l2PrefetchBytesCap();
++    const moved = if (cap == 0) bytes else @min(bytes, cap);
++    if (moved < 16 or ptr % 16 != 0) return;
+     var a: cuda.Args = .{};
+     a.add(ptr);
+-    a.add(@as(i64, @intCast(bytes)));
++    a.add(@as(i64, @intCast(moved)));
+     const threads: usize = 256;
+-    const blocks = @max(1, @min(l2PrefetchMaxBlocks(), std.math.divCeil(usize, bytes, threads * 16384) catch unreachable));
++    const blocks = @max(1, @min(l2PrefetchMaxBlocks(), std.math.divCeil(usize, moved, threads * 16384) catch unreachable));
+     try go(k.l2_prefetch, s, .{ .x = @intCast(blocks) }, @intCast(threads), &a);
+ }
+ 
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index bb18ae7fd..7df1b3e37 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -260,6 +260,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_L2_STAGE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls stage each layer's 8-bit o and its router into L2 from the side stream in windows that move little memory; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_PREFETCH", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: decode calls prefetch the next layer's 8-bit q weight into L2 from the side stream after each layer's experts, at most half the L2; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_L2_PREFETCH_MAX_BLOCKS", .scope = .inkling2, .kind = .u32, .forms = "a whole block count from 0 to 4294967295 (hints only, no numeric change; 1 to 64 caps the L2 prefetch launch's grid, more clamps to 64; unset or 0 is 8)" },
++    .{ .name = "TF_INKLING2_L2_PREFETCH_BYTES", .scope = .inkling2, .kind = .u32, .forms = "a whole byte count (hints only, no numeric change; 1 or more caps every tf_ink2_l2_prefetch launch's bytes to that many, moving less of each weight; under 16 prefetches nothing; unset or 0 is each weight's full bytes)" },
++    .{ .name = "TF_INKLING2_L2_STAGE_O_AT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: TF_INKLING2_L2_STAGE's o codes and scale issue after attention, just before the o projection reads them, instead of beside prep and attention; hints only, the same bits; unset or blank is 0)" },
+     .{ .name = "TF_MINIMAX_WORLD", .scope = .minimax_m3, .kind = .u32, .forms = "a whole world size from 1", .flag = "--tp", .retire = alias_retire },
+     .{ .name = "TF_MINIMAX_GRAPHS", .scope = .minimax_m3, .kind = .flag, .forms = "0 or 1 (1 records one-stream decode verify windows as CUDA graphs; default 0)" },
+     .{ .name = "TF_NEMOTRON_RANK", .scope = .nemotron, .kind = .u32, .forms = "a whole rank from 0", .flag = "--rank", .retire = alias_retire },
+-- 
+2.56.1
+

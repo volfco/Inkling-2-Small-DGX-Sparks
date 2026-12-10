@@ -1,0 +1,140 @@
+From 45d8da46bed2472ee547b92b1d50dc518b9ce728 Mon Sep 17 00:00:00 2001
+From: work <work@local>
+Date: Fri, 4 Dec 2026 10:48:25 -0800
+Subject: [PATCH] 0095 inkling2: TF_INKLING2_EXL3_UCOUNT per-call expert-count
+ instrumentation
+
+---
+ zig/src/cuda/exl3_experts.zig    | 96 ++++++++++++++++++++++++++++++++
+ zig/src/platform/environment.zig |  1 +
+ 2 files changed, 97 insertions(+)
+
+diff --git a/zig/src/cuda/exl3_experts.zig b/zig/src/cuda/exl3_experts.zig
+index a9c1f55..510d2d5 100644
+--- a/zig/src/cuda/exl3_experts.zig
++++ b/zig/src/cuda/exl3_experts.zig
+@@ -16,6 +16,95 @@ pub const DType = exl3.DType;
+ pub const Codebook = exl3.Codebook;
+ pub const prompt = @import("exl3_prompt.zig");
+ 
++// TF_INKLING2_EXL3_UCOUNT diagnostics: per grouped-call expert-count stats. Diagnostic only.
++// The engine is effectively single-threaded here, so the counters are plain u64s (no atomics, no locks).
++const EXL3_HIST_BINS: usize = 384; // Inkling-2's expert count
++const UCOUNT_MAX_ITEMS: i32 = 8192; // decode is < 100 items; defensive cap on the ucount device int
++
++// 96 KB of staging for the item plan copy; file scope (BSS), not stack.
++var ucount_stage: [8192 * 3]i32 = undefined;
++
++const UcountStats = struct {
++    calls: u64 = 0,
++    sum_distinct: u64 = 0,
++    max_distinct: u64 = 0,
++    sum_pairs: u64 = 0,
++    sum_items: u64 = 0,
++    hist: [1024]u64 = @splat(0),
++    skipped_big_ucount: u64 = 0,
++    skipped_big_expert: u64 = 0,
++    nonitems_calls: u64 = 0,
++};
++var ucount_stats = UcountStats{};
++
++var ucount_cache: ?bool = null;
++
++fn ucountEnabled() bool {
++    if (ucount_cache) |v| return v;
++    const v = blk: {
++        const s = std.c.getenv("TF_INKLING2_EXL3_UCOUNT") orelse break :blk false;
++        const t = std.mem.span(s);
++        break :blk std.mem.eql(u8, t, "1");
++    };
++    ucount_cache = v;
++    return v;
++}
++
++// After route(): sync-copy ucount and the items array on stream s, then fold them into the counters.
++fn ucountProbe(s: Stream, ucount: u64, items: u64, p: usize) !void {
++    var hc: i32 = 0;
++    try s.d.check(s.d.api.cuMemcpyDtoHAsync_v2(&hc, ucount, 4, s.handle), "cuMemcpyDtoHAsync");
++    try s.synchronize();
++    if (hc < 0 or hc > UCOUNT_MAX_ITEMS) {
++        ucount_stats.skipped_big_ucount += 1;
++        return;
++    }
++    const n: usize = @intCast(hc);
++    if (n > 0) {
++        try s.d.check(s.d.api.cuMemcpyDtoHAsync_v2(ucount_stage[0..].ptr, items, n * 3 * 4, s.handle), "cuMemcpyDtoHAsync");
++        try s.synchronize();
++    }
++    var bitmap: [1024 / 64]u64 = @splat(0);
++    var distinct: u64 = 0;
++    var i: usize = 0;
++    while (i < n) : (i += 1) {
++        const e = ucount_stage[3 * i];
++        const cnt = ucount_stage[3 * i + 2];
++        if (e < 0 or e >= 1024) {
++            ucount_stats.skipped_big_expert += 1;
++            continue;
++        }
++        const eu: usize = @intCast(e);
++        const mask = @as(u64, 1) << @as(u6, @intCast(eu % 64));
++        if (bitmap[eu / 64] & mask == 0) {
++            bitmap[eu / 64] |= mask;
++            distinct += 1;
++        }
++        if (cnt > 0) ucount_stats.hist[eu] += @intCast(cnt);
++    }
++    ucount_stats.calls += 1;
++    ucount_stats.sum_distinct += distinct;
++    ucount_stats.sum_items += @intCast(n);
++    ucount_stats.sum_pairs += @intCast(p);
++    if (distinct > ucount_stats.max_distinct) ucount_stats.max_distinct = distinct;
++    if (ucount_stats.calls % 512 == 0) ucountLog();
++}
++
++fn ucountLog() void {
++    const calls = ucount_stats.calls;
++    const mean_d = @as(f64, @floatFromInt(ucount_stats.sum_distinct)) / @as(f64, @floatFromInt(calls));
++    const mean_p = @as(f64, @floatFromInt(ucount_stats.sum_pairs)) / @as(f64, @floatFromInt(calls));
++    std.log.info("exl3-ucount calls={d} mean_distinct={d:.2} max_distinct={d} pairs_per_call={d:.2} sum_items={d} skipped_big_ucount={d} skipped_big_expert={d} nonitems_calls={d}", .{ calls, mean_d, ucount_stats.max_distinct, mean_p, ucount_stats.sum_items, ucount_stats.skipped_big_ucount, ucount_stats.skipped_big_expert, ucount_stats.nonitems_calls });
++    var buf: [EXL3_HIST_BINS * 21]u8 = undefined; // 20 digits + comma per bin
++    var fbs = std.Io.Writer.fixed(&buf);
++    const w = &fbs;
++    for (0..EXL3_HIST_BINS) |i| {
++        if (i != 0) w.writeAll(",") catch return;
++        w.print("{d}", .{ucount_stats.hist[i]}) catch return;
++    }
++    std.log.info("exl3-ucount-hist: {s}", .{w.buffered()});
++}
++
+ /// One layer's routed experts (experts.py's Exl3RoutedExperts): per-expert trellis pointers, stacked scales, the clamp.
+ pub const Layer = struct {
+     gate: u64, // int64 [E], one trellis pointer per expert
+@@ -259,6 +348,13 @@ pub const Experts = struct {
+             a.add(i32d(rows));
+             try launch_.launch(e.group, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 1024, .y = 1, .z = 1 }, .shared = @intCast(rows * slots * 4) }, s, &a);
+         }
++        if (ucountEnabled()) {
++            if (items) {
++                try ucountProbe(s, ucount, uids, p);
++            } else {
++                ucount_stats.nonitems_calls += 1;
++            }
++        }
+ 
+         if (items and it.?.rot_rows != null) {
+             var r: launch_.Args = .{};
+diff --git a/zig/src/platform/environment.zig b/zig/src/platform/environment.zig
+index d987b86..4423c3e 100644
+--- a/zig/src/platform/environment.zig
++++ b/zig/src/platform/environment.zig
+@@ -207,6 +207,7 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_INKLING2_VERIFY_TRACE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each verify forward's rows, streams and ms, and each DSpark hold's; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_LONE_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a lone stream's verify window ms by its rows, for the depth rule (unset: none)" },
+     .{ .name = "TF_INKLING2_LEARN_ROW_COSTS", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: the depth rule learns each shared round's per-row cost from the rounds it serves and prices rows with it, seeded from TF_INKLING2_SHARED_COSTS; unset or blank is 0)" },
++    .{ .name = "TF_INKLING2_EXL3_UCOUNT", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: per grouped expert call, sync-copy the item plan and log expert-count stats every 512 calls; diagnostic only, perturbs timing; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_ROUND_PROFILE", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: /metrics carries engine_rounds_total and engine_step/verify/draft seconds; unset or blank is 0)" },
+     .{ .name = "TF_INKLING2_SHARED_COSTS", .scope = .inkling2, .kind = .path, .forms = "rows:ms pairs, comma-separated: a shared verify forward's ms by its total rows, for the depth rule (unset: none)" },
+     .{ .name = "TF_INKLING2_DSPARK_DEBUG", .scope = .inkling2, .kind = .flag, .forms = "0 or 1 (1: rank 0 logs each DSpark block's drafts and its features' scale; unset or blank is 0)" },
+-- 
+2.56.1
+
